@@ -71,6 +71,18 @@ if CommandLine.arguments.contains("--app") {
                     p.orderFrontRegardless()
                     windows[p.windowNumber] = p
                     print("opened \(p.windowNumber)")
+                case "menu":
+                    // What an open menu is to the window server: a borderless window at the menu level ("menu x y", AppKit
+                    // coordinates). A real NSMenu would hold this app's main thread until it closes.
+                    let x = words.count == 3 ? Double(words[1]) ?? 340 : 340, y = words.count == 3 ? Double(words[2]) ?? 340 : 340
+                    let p = NSPanel(contentRect: NSRect(x: x, y: y, width: 360, height: 200),
+                                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                    p.isReleasedWhenClosed = false
+                    p.level = .popUpMenu
+                    p.hidesOnDeactivate = false
+                    p.orderFrontRegardless()
+                    windows[p.windowNumber] = p
+                    print("opened \(p.windowNumber)")
                 case "dialog":
                     // A dialog the app opens and makes key, as an Open or Save panel would be ("dialog x y", AppKit coordinates).
                     let x = words.count == 3 ? Double(words[1]) ?? 340 : 340, y = words.count == 3 ? Double(words[2]) ?? 340 : 340
@@ -93,6 +105,10 @@ if CommandLine.arguments.contains("--app") {
                     // The app switches window by itself, as a launcher shortcut or the app switcher would.
                     if let n = words.last.flatMap(Int.init) { windows[n]?.makeKeyAndOrderFront(nil) }
                     print("selected")
+                case "stall":
+                    // The app answers nothing for a moment ("stall <ms>"), as a busy one does.
+                    print("stalling")
+                    usleep(UInt32(words.last.flatMap(Int.init) ?? 300) * 1000)
                 case "front":
                     windows.values.forEach { $0.orderFrontRegardless() }
                     print("front")
@@ -219,7 +235,9 @@ func open(_ command: String = "open", in app: Helper? = nil) -> CGWindowID {
     return id
 }
 
-@discardableResult func tatami(_ args: String...) -> String {
+@discardableResult func tatami(_ args: String...) -> String { tatami(args) }
+/// Without `settle` the next command follows at once, before tatami and the apps are done with this one.
+@discardableResult func tatami(_ args: [String], settle: Bool = true) -> String {
     let p = Process(), out = Pipe()
     p.executableURL = binary
     p.arguments = args
@@ -228,7 +246,7 @@ func open(_ command: String = "open", in app: Helper? = nil) -> CGWindowID {
     p.standardError = out
     try! p.run()
     p.waitUntilExit()
-    usleep(350_000)
+    if settle { usleep(350_000) }
     return String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
 }
 
@@ -365,6 +383,16 @@ scenario("hover", needsMouse: true) {
     _ = ask("front")  // synthetic mouse input lands on whatever is on top: make sure that is the test windows
     hover(CGPoint(x: frame(b).midX, y: frame(b).midY))
     check("hovering the right window focuses it (same app, no raise)", "focused \(focused())") { focused() == b }
+    // Found in use: on the way from a Window to its menu bar the mouse crosses other Windows; each took focus, and the
+    // menu bar was another app's by the time the mouse got there.
+    let from = CGPoint(x: frame(b).midX, y: frame(b).midY), to = CGPoint(x: frame(a).midX, y: area.minY - 5)
+    for i in 1...30 {
+        let t = Double(i) / 30
+        mouse(.mouseMoved, CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t))
+        usleep(15_000)
+    }
+    usleep(500_000)
+    check("crossing the left window on the way to the menu bar does not focus it", "focused \(focused())") { focused() == b }
     // Focus from outside while the mouse moves.
     let held = CGPoint(x: frame(a).midX + 50, y: frame(a).midY + 50)
     hover(held)
@@ -516,6 +544,24 @@ scenario("prompt", needsMouse: true) {
     check("the mouse on that Window itself does", "focused \(focused())") { focused() == a }
 }
 
+// Found in use: a menu bar dropdown hanging over a Window that did not have the keyboard closed as soon as the mouse
+// went down it: the mouse counted as being on that Window, which took focus.
+scenario("menu", needsMouse: true) {
+    let a = open(), b = open()
+    check("the second window has the keyboard", "focused \(focused())") { focused() == b }
+    // Over the first window, which does not have the keyboard. The menu is the managed app's own: the harder case.
+    let menu = open("menu \(Int(frame(a).midX - 180)) \(Int(primaryHeight - (frame(a).midY + 100)))")
+    defer { _ = ask("close \(menu)") }
+    usleep(500_000)
+    hover(CGPoint(x: frame(b).midX, y: frame(b).midY))
+    hover(CGPoint(x: frame(a).midX + 20, y: frame(a).midY + 10))
+    hover(CGPoint(x: frame(a).midX - 20, y: frame(a).midY - 10))
+    usleep(600_000)
+    check("the mouse on an open menu does not focus the Window underneath", "focused \(focused()), underneath \(a)") { focused() == b }
+    hover(CGPoint(x: frame(a).midX, y: frame(a).minY + 40))  // on the first window itself, beside the menu
+    check("the mouse on that Window itself does", "focused \(focused())") { focused() == a }
+}
+
 // Found in use: System Settings never gets wider than about 740 px. Tiled, it left most of its tile empty,
 // and in an Accordion the windows behind showed through.
 scenario("capped") {
@@ -525,6 +571,11 @@ scenario("capped") {
     check("a window that will not grow to its tile becomes a Floating Window", tatami("state")) { isFloating(capped) }
     check("and the Tiled Window has the Monitor to itself", show(frame(a))) { near(frame(a).width, area.width - 2 * outer) }
     check("it kept a size it accepts", show(frame(capped))) { frame(capped).width <= 601 && frame(capped).minX < parkX }
+    // Found in use: Rex's Settings window could not be tiled by hand, it floated again at once.
+    _ = ask("select \(capped)")
+    tatami("float", "toggle")
+    usleep(2_000_000)
+    check("tiled by hand, it stays tiled", tatami("state")) { !isFloating(capped) }
 }
 
 // Found in use: hovering the edge of a Window behind gave it the keyboard while it stayed behind, and the Window
@@ -580,13 +631,34 @@ scenario("desks") {
     }
 }
 
-scenario("minimum") {
-    let a = open(), b = open(), big = open("open 1100 300")
-    check("a window with a wide minimum keeps it", show(frame(big))) { frame(big).width >= 1100 }
-    check("and no tiled window overlaps another", "a \(show(frame(a))) b \(show(frame(b))) big \(show(frame(big)))") {
-        let f = [frame(a), frame(b), frame(big)].map { $0.insetBy(dx: 2, dy: 2) }
-        return !f[0].intersects(f[1]) && !f[0].intersects(f[2]) && !f[1].intersects(f[2])
+// Found in use: tatami used to learn minimum sizes and move the splits, flip them or float a window to make
+// room. Windows drift through sizes of their own while they settle, so it learnt wrong ones and the Desk kept
+// rearranging itself. A window that will not shrink now overlaps its neighbour, and nothing else moves.
+// A Desk switch taken back at once: the first Desk's app is slow, so macOS gives its Window the keyboard only
+// after tatami has asked for the other one. That is no Follow: the Desk asked for last is the one that shows.
+scenario("desk-and-back") {
+    let a = open()
+    let homeDesk = focusedDesk()
+    tatami("desk", "9")
+    let x = open(in: other)
+    tatami("desk", homeDesk)
+    _ = ask("stall 300", other)
+    tatami(["desk", "9"], settle: false)
+    tatami("desk", homeDesk)
+    usleep(1_200_000)
+    check("a Desk left again before its Window got focus does not come back", tatami("state")) {
+        focusedDesk() == homeDesk && frame(x).minX >= parkX && frame(a).minX < parkX
     }
+    check("and the keyboard is on the Window of the Desk that shows", "focused \(focused()), expected \(a)") { focused() == a }
+}
+
+scenario("minimum") {
+    let a = open(), b = open()
+    let before = (frame(a), frame(b))
+    let big = open("open 1100 300")
+    usleep(1_500_000)
+    check("a window with a wide minimum stays tiled", tatami("state")) { !isFloating(big) && !isFloating(a) && !isFloating(b) }
+    check("and the other windows keep their halves", "a \(show(frame(a))), was \(show(before.0))") { near(frame(a).width, before.0.width) }
 }
 
 scenario("floating") {
@@ -692,8 +764,16 @@ scenario("panel") {
     check("the window has focus", "focused \(focused())") { focused() == a }
     let panel = open("panel")
     usleep(600_000)
-    check("a panel its app shows without focusing it is a Floating Window", tatami("state")) { isFloating(panel) }
-    check("but tatami does not give it focus", "focused \(focused()), was \(a), panel \(panel)") { focused() == a }
+    // Found in use: Rex lays an invisible panel of this kind over its whole window. As a Floating Window it got a
+    // border and a Desk of its own, and the mouse over it took the keyboard from the window, closing its dropdowns.
+    check("a panel its app shows without activating is not a Window", tatami("state")) { !tatami("state").contains(String(panel)) }
+    check("and tatami does not give it focus", "focused \(focused()), was \(a), panel \(panel)") { focused() == a }
+    if mouseTests {
+        _ = ask("front")
+        hover(CGPoint(x: frame(panel).midX, y: frame(panel).midY))
+        usleep(600_000)
+        check("nor does the mouse over it", "focused \(focused()), was \(a), panel \(panel)") { focused() == a }
+    }
     _ = ask("close \(panel)")
     usleep(600_000)
     check("and closing it leaves focus where it was", "focused \(focused()), was \(a)") { focused() == a }
@@ -711,6 +791,13 @@ scenario("dialogs") {
         near(frame(a).minX, before.0.minX) && near(frame(a).width, before.0.width) && near(frame(b).minX, before.1.minX) && near(frame(b).width, before.1.width)
     }
     check("it has the focus its app gave it", "focused \(focused()), dialog \(dialog)") { focused() == dialog }
+    if mouseTests {
+        // Found in use: Rex's dropdowns closed as soon as the mouse moved, still over the window they belong to.
+        _ = ask("front")
+        hover(CGPoint(x: frame(a).minX + 30, y: frame(a).midY))
+        usleep(600_000)
+        check("and keeps it while the mouse is on another window of its app", "focused \(focused()), dialog \(dialog)") { focused() == dialog }
+    }
     tatami("desk", "9")
     check("it hides with its Desk", show(frame(dialog))) { frame(dialog).minX >= parkX }
     tatami("desk", "last")
