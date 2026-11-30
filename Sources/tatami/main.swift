@@ -11,6 +11,7 @@ guard !arguments.isEmpty else {
            tatami focus|move <left|right|up|down>
            tatami desk <1-10|last> | send <1-10>
            tatami split|layout|float|fullscreen toggle
+           tatami pause toggle        (stop tiling, keep running; again to resume)
            tatami exec <shell command>
     """)
     exit(64)

@@ -2,7 +2,8 @@ import AppKit
 import ApplicationServices
 import TatamiCore
 
-enum Placement: Equatable { case frame(Rect), parked, free }
+/// `free`: a Floating Window keeps its own frame, on the Monitor of its Desk.
+enum Placement: Equatable { case frame(Rect), parked, free(on: Rect) }
 
 enum WindowEvent {
     case opened(WindowID, AppWorker, at: Rect, title: String, floating: Bool, initial: Bool)
@@ -12,10 +13,10 @@ enum WindowEvent {
     case focused(WindowID)
     /// A Tiled Window is not where tatami put it (mouse drag, or the app moved itself).
     case changed(WindowID)
-    /// The Window refused to shrink; 0 for a dimension it accepted.
-    case minimum(WindowID, width: Double, height: Double)
     /// The Window will not grow to its tile.
     case fixed(WindowID)
+    /// The size the Window stopped growing at; 0 for a dimension that filled its tile.
+    case maximum(WindowID, width: Double, height: Double)
     case nativeFullscreen(WindowID, Bool)
     /// Where the Window really is now (for its border).
     case frame(WindowID, Rect)
@@ -25,6 +26,10 @@ enum WindowEvent {
 var parkCorner = CGPoint.zero
 /// Monitor frames, for centring a Window that stops being tiled.
 var monitorRects: [Rect] = []
+
+/// Counts the focus requests of all workers, so one that waited in a slow app's queue knows a newer one was made.
+private let focusLock = NSLock()
+private var focusRequests = 0
 
 /// All Accessibility traffic for one app, on its own serial queue, so a hung app only stalls itself.
 final class AppWorker {
@@ -41,6 +46,8 @@ final class AppWorker {
     private var retryScheduled = false
     private var retries: [WindowID: Int] = [:]  // clamped-resize retries for the current target
     private var refusals: [WindowID: Int] = [:]  // placements the app refused outright, for the current target
+    private var putBack: [WindowID: Int] = [:]  // times its app moved a window off its tile and it was put back, same
+    private var puttingBack: Set<WindowID> = []
     private var sizes: [WindowID: CGSize] = [:]  // last size set, to skip the slow resize call on a Desk switch
     private var saved: [WindowID: CGPoint] = [:]  // position before parking
     private var native: Set<WindowID> = []  // in macOS native fullscreen
@@ -67,7 +74,7 @@ final class AppWorker {
 
     func place(_ id: WindowID, _ target: Placement) {
         queue.async { [self] in
-            if wanted[id] != target { retries[id] = nil; refusals[id] = nil }
+            if wanted[id] != target { retries[id] = nil; refusals[id] = nil; putBack[id] = nil }
             wanted[id] = target
             apply(id)
         }
@@ -77,6 +84,11 @@ final class AppWorker {
         guard let w = windows[id], let target = wanted[id], placed[id] != target, !native.contains(id) else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         guard !hung else { return retryLater() }
+        // An app busy with the last move answers the next call late, and its other windows and its focus wait behind.
+        defer {
+            let took = (DispatchTime.now().uptimeNanoseconds - now) / 1_000_000
+            if took > 50 { debug("\(app.localizedName ?? "?") took \(took) ms to place window \(id)") }
+        }
         let animated = calm()
         defer { if animated { excite() } }
         var err = AXError.success
@@ -101,33 +113,25 @@ final class AppWorker {
                                 apply(id)
                             }
                         } else {
-                            // Still smaller after the retries, and no longer changing: a window with a maximum size
-                            // (System Settings). It floats rather than leave its tile half empty.
-                            // ponytail: 100 px threshold, so a terminal snapping to whole character cells stays tiled.
-                            func tooSmall(_ z: CGSize?) -> Bool { z.map { $0.width < s.width - 100 || $0.height < s.height - 100 } ?? false }
+                            // Still smaller after the retries, and no longer changing: a window with a maximum size.
+                            // The Window beside it gets what it leaves (Rex's Settings window stops at 900 px wide).
+                            // Far short of its tile (System Settings) it floats, rather than leave it half empty.
+                            // ponytail: 32 and 100 px thresholds, so a terminal snapping to whole character cells is
+                            // neither. Raise the first if a big font makes a terminal's neighbour creep.
+                            func short(_ z: CGSize?, by d: CGFloat) -> Bool { z.map { $0.width < s.width - d || $0.height < s.height - d } ?? false }
                             var last = size(w), still = 0
-                            for _ in 0..<20 where tooSmall(last) && still < 3 {
+                            for _ in 0..<20 where short(last, by: 32) && still < 3 {
                                 usleep(50_000)
                                 let next = size(w)
                                 still = next == last ? still + 1 : 0
                                 last = next
                             }
-                            if tooSmall(last) { send(.fixed(id)) }
+                            if let got = last, short(got, by: 32) {
+                                send(.maximum(id, width: got.width < s.width - 32 ? got.width : 0,
+                                              height: got.height < s.height - 32 ? got.height : 0))
+                                if short(got, by: 100) { send(.fixed(id)) }
+                            }
                         }
-                    }
-                    // Apps resize late or animate: a size is a minimum only once it has stopped changing
-                    // (same for 150 ms, waiting 1 s at most) and is still too big.
-                    func tooBig(_ z: CGSize?) -> Bool { z.map { $0.width > s.width + 1 || $0.height > s.height + 1 } ?? false }
-                    var last = size(w), still = 0
-                    for _ in 0..<20 where tooBig(last) && still < 3 {
-                        usleep(50_000)
-                        let next = size(w)
-                        still = next == last ? still + 1 : 0
-                        last = next
-                    }
-                    if let got = last, tooBig(got) {
-                        send(.minimum(id, width: got.width > s.width + 1 ? got.width : 0,
-                                      height: got.height > s.height + 1 ? got.height : 0))
                     }
                 }
             }
@@ -135,7 +139,16 @@ final class AppWorker {
             guard let p = position(w) else { return }
             saved[id] = p
             err = setPosition(w, parkCorner)
-        case .free:
+        case .free(let home):
+            defer {
+                // Its Desk shows on another Monitor (sent or moved there): the Window follows, same spot on that one.
+                // Only when the target changes, so dragging it across Monitors by hand is not fought.
+                if err == .success, let r = frame(w), !home.contains(r.x + r.w / 2, r.y + r.h / 2) {
+                    let from = monitorRects.first { $0.contains(r.x + r.w / 2, r.y + r.h / 2) }
+                    err = setPosition(w, from.map { CGPoint(x: home.x + r.x - $0.x, y: home.y + r.y - $0.y) }
+                        ?? CGPoint(x: home.x + (home.w - r.w) / 2, y: home.y + (home.h - r.h) / 2))
+                }
+            }
             if placed[id] == .parked {
                 err = setPosition(w, saved[id] ?? CGPoint(x: 40, y: 40))
             } else if case .frame(let tile)? = placed[id],
@@ -208,9 +221,16 @@ final class AppWorker {
 
     /// `raise` false is focus-follows-mouse. `previous` is the Window that had focus.
     func focus(_ id: WindowID, raise: Bool, previous: (pid: pid_t, window: WindowID)?, then done: (() -> Void)? = nil) {
+        let mine = focusLock.withLock { focusRequests += 1; return focusRequests }
         queue.async { [self] in
             defer { if let done { DispatchQueue.main.async(execute: done) } }
             guard !hung, let w = windows[id] else { return }
+            // Each app has its own queue, and this one may have been busy placing windows of a slow app while tatami
+            // asked for another Window (Desk 3 and straight back to 1): sent now, macOS would end on the Window of
+            // the Desk just hidden.
+            guard focusLock.withLock({ focusRequests }) == mine else {
+                return debug("focus on window \(id) of \(app.localizedName ?? "?") dropped: a newer one was asked for meanwhile")
+            }
             focusWindow(pid: app.processIdentifier, window: id, previous: previous, raise: raise)
             // Raise once the app is frontmost: before that, it only reorders the window within its own app.
             if raise { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
@@ -234,13 +254,14 @@ final class AppWorker {
         }
     }
 
-    /// Bring parked Windows back on-screen (tatami is quitting).
+    /// Bring parked Windows back on-screen (tatami is quitting or paused).
     func restore(in group: DispatchGroup) {
         queue.async(group: group) { [self] in
             let animated = calm()
             defer { if animated { excite() } }
             for (id, p) in placed where p == .parked {
                 if let w = windows[id] { setPosition(w, saved[id] ?? CGPoint(x: 40, y: 40)) }
+                placed[id] = nil; wanted[id] = nil  // a pause ends with a fresh `place`
             }
         }
     }
@@ -256,11 +277,20 @@ final class AppWorker {
         }
     }
 
+    /// Look for Windows again. Started with the lid closed or the screen asleep (login, then straight to sleep),
+    /// nothing is on screen and the app may not answer: its Windows were skipped, and windows that already exist
+    /// announce nothing later. Found this way they count as already open: no focus, Desk of their Monitor.
+    func rescan() {
+        queue.async { [self] in
+            if observer == nil { start(attempt: 0) } else { scan(initial: true) }
+        }
+    }
+
     // MARK: On `queue`
 
     private func start(attempt: Int) {
         var created: AXObserver?
-        guard AXObserverCreate(app.processIdentifier, observerCallback, &created) == .success, let created else { return }
+        guard observer == nil, AXObserverCreate(app.processIdentifier, observerCallback, &created) == .success, let created else { return }
         let me = Unmanaged.passUnretained(self).toOpaque()
         let err = AXObserverAddNotification(created, element, kAXWindowCreatedNotification as CFString, me)
         guard err == .success || err == .notificationAlreadyRegistered else {
@@ -304,6 +334,7 @@ final class AppWorker {
 
     private func forget(_ id: WindowID) {
         windows[id] = nil; wanted[id] = nil; placed[id] = nil; sizes[id] = nil; saved[id] = nil; native.remove(id)
+        putBack[id] = nil
         send(.closed(id))
     }
 
@@ -319,10 +350,21 @@ final class AppWorker {
         send(.frame(id, got))
         guard case .frame(let want)? = placed[id] else { return }
         let off = [got.x - want.x, got.y - want.y, got.w - want.w, got.h - want.h].contains { abs($0) > 2 }
-        if off { send(.changed(id)) }
+        guard off else { return }
+        send(.changed(id))
+        // No mouse button down: its app moved it, not the user (Rex takes back the frame it had last time a moment
+        // after opening, and sat at half its tile). Back to its tile once it has settled. A few times at most: a
+        // window that will not shrink to its tile is off it too, and would be asked for ever.
+        guard NSEvent.pressedMouseButtons == 0, putBack[id, default: 0] < 3, puttingBack.insert(id).inserted else { return }
+        putBack[id, default: 0] += 1
+        queue.asyncAfter(deadline: .now() + 0.5) { [self] in
+            puttingBack.remove(id)
+            placed[id] = nil; sizes[id] = nil
+            apply(id)
+        }
     }
 
-    private func scan() {
+    private func scan(initial: Bool = false) {
         guard let observer, !app.isHidden, let list = attribute(element, kAXWindowsAttribute) as? [AXUIElement] else { return }
         // Apps keep invisible helper windows around: a real one is in the window server's on-screen list.
         let visible = Set((CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[CFString: Any]] ?? [])
@@ -332,9 +374,14 @@ final class AppWorker {
         for w in list {
             var id: CGWindowID = 0
             guard _AXUIElementGetWindow(w, &id) == .success, windows[id] == nil, visible.contains(id),
-                  let subrole = attribute(w, kAXSubroleAttribute) as? String,
-                  [kAXStandardWindowSubrole, kAXDialogSubrole, kAXSystemDialogSubrole, kAXFloatingWindowSubrole].contains(subrole)
-            else { continue }
+                  let subrole = attribute(w, kAXSubroleAttribute) as? String else { continue }
+            // A system dialog is a panel that does not activate its app: what apps build overlays, dropdowns, tooltips
+            // and indicators from. Those are part of a Window, not Windows (Rex lays an invisible one over its whole
+            // window: as a Floating Window it got a border, a Desk of its own, and the keyboard from the mouse).
+            guard [kAXStandardWindowSubrole, kAXDialogSubrole, kAXFloatingWindowSubrole].contains(subrole) else {
+                debug("window \(id) of \(app.localizedName ?? "?"): \(subrole), left alone")
+                continue
+            }
             for n in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
                       kAXWindowMovedNotification, kAXWindowResizedNotification, kAXTitleChangedNotification] {
                 AXObserverAddNotification(observer, w, n as CFString, me)
@@ -351,7 +398,8 @@ final class AppWorker {
             AXUIElementIsAttributeSettable(w, kAXSizeAttribute as CFString, &resizable)
             let floating = subrole != kAXStandardWindowSubrole || !resizable.boolValue || app.activationPolicy != .regular
             floated = floated || floating
-            send(.opened(id, self, at: r, title: attribute(w, kAXTitleAttribute) as? String ?? "", floating: floating, initial: !scanned))
+            debug("window \(id) of \(app.localizedName ?? "?"): \(subrole), resizable \(resizable.boolValue)")
+            send(.opened(id, self, at: r, title: attribute(w, kAXTitleAttribute) as? String ?? "", floating: floating, initial: initial || !scanned))
             if attribute(w, "AXFullScreen") as? Bool == true {
                 native.insert(id)
                 send(.nativeFullscreen(id, true))

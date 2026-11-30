@@ -57,9 +57,9 @@ public struct World {
     var desks: [Int: Desk] = [:]
     var active: [MonitorID: Int] = [:]  // may keep entries for disconnected Monitors, used when they return
     var lastDesk: Int?
-    var mins: [WindowID: Node.Size] = [:]  // minimum sizes learnt from refused resizes
     var floatFrames: [WindowID: Rect] = [:]  // where Floating Windows are, as the shell reports it
-    var native: Set<WindowID> = []  // in macOS native fullscreen: unmanaged, tile kept
+    var native: Set<WindowID> = []  // in macOS native fullscreen: unmanaged, its tile free meanwhile
+    var maxs: [WindowID: Node.Size] = [:]  // sizes Windows stopped growing at, short of their tiles
     var ghostFloats: [WindowID: Int] = [:]  // placeholders for Floating Windows of a restored arrangement -> Desk
     var ghostFront: [Int: WindowID] = [:]  // the placeholder that was each Desk's focused Window
 
@@ -94,6 +94,8 @@ public struct World {
     public func desk(of w: WindowID) -> Int? { desks.first { $0.value.history.contains(w) }?.key }
     public func windows(onDesk n: Int) -> [WindowID] { desks[n]?.history ?? [] }
     public func layoutKind(ofDesk n: Int) -> LayoutKind? { desks[n]?.layout }
+    /// The Monitor a Window's Desk shows on.
+    public func monitorFrame(of w: WindowID) -> Rect? { desk(of: w).map { frame(desks[$0]!.monitor) } }
 
     // MARK: Saving and restoring
 
@@ -166,9 +168,9 @@ public struct World {
             let d = desks[n]!
             let m = monitors.firstIndex { $0.id == d.monitor }.map { $0 + 1 } ?? 0
             let flags = (active[d.monitor] == n ? "active " : "") + (n == focusedDesk ? "focused " : "")
-            let mins = d.history.compactMap { w in mins[w].map { "\(w)≥\(Int($0.w))x\(Int($0.h))" } }
+            let caps = d.history.compactMap { w in maxs[w].map { "\(w)≤\($0.w)x\($0.h)" } }
             return "desk \(n) monitor \(m) \(flags)\(d.layout) tiled \(d.live?.leaves ?? []) floating \(d.floating)"
-                + (mins.isEmpty ? "" : " min \(mins.joined(separator: " "))")
+                + (caps.isEmpty ? "" : " max \(caps.joined(separator: " "))")
         }.joined(separator: "\n")
     }
 
@@ -179,7 +181,7 @@ public struct World {
             guard active[d.monitor] == n else { out.hidden.formUnion(d.history); continue }
             let m = frame(d.monitor)
             out.floating.formUnion(d.floating)
-            if let tree = d.live {
+            if let tree = tiled(d) {
                 switch d.layout {
                 case .dwindle:
                     for (w, r) in tiles(d) { out.frames[w] = r.inset(config.gapInner / 2) }
@@ -225,24 +227,10 @@ public struct World {
     public mutating func close(_ w: WindowID) {
         guard let n = desk(of: w) else { return }
         detach(w, from: n)
-        mins[w] = nil
+        maxs[w] = nil
         floatFrames[w] = nil
         native.remove(w)
         collect()
-    }
-
-    /// The Window refused a smaller size. Its tile grows; if the Desk cannot fit it at all, it floats.
-    public mutating func setMinimumSize(_ w: WindowID, width: Double, height: Double) {
-        guard let n = desk(of: w), let tree = desks[n]!.live, tree.contains(w) else { return }
-        mins[w] = (max(mins[w]?.w ?? 0, width), max(mins[w]?.h ?? 0, height))
-        let need = tree.minSize(minimum), area = tileArea(desks[n]!)
-        if need.w > area.w + 0.5 || need.h > area.h + 0.5 {
-            let history = desks[n]!.history
-            detach(w, from: n)
-            insert(w, into: n, floating: true)
-            desks[n]!.history = history
-            mins[w] = nil
-        }
     }
 
     /// The Window will not grow to its tile: it floats, rather than leave part of the tile empty.
@@ -252,16 +240,27 @@ public struct World {
         detach(w, from: n)
         insert(w, into: n, floating: true)
         desks[n]!.history = history
-        mins[w] = nil
     }
 
-    /// The Window entered or left macOS native fullscreen. Meanwhile tatami leaves it alone and keeps its tile.
+    /// The Window entered or left macOS native fullscreen. Meanwhile tatami leaves it alone and the others use its tile.
     public mutating func setNativeFullscreen(_ w: WindowID, _ on: Bool) {
         if on { native.insert(w) } else { native.remove(w) }
     }
 
     /// Where a Window really is. Only Floating Windows need it: the core cannot know their frames otherwise.
-    public mutating func observed(_ w: WindowID, at frame: Rect) { floatFrames[w] = frame }
+    public mutating func observed(_ w: WindowID, at frame: Rect) {
+        floatFrames[w] = frame
+        // Bigger than the maximum learnt for it: that was not its maximum (or no longer is).
+        if let m = maxs[w], frame.w > m.w + 1 || frame.h > m.h + 1 { maxs[w] = nil }
+    }
+
+    /// The Window stopped growing short of its tile; 0 for a dimension it filled. The Window beside it takes
+    /// the rest, instead of a hole nobody covers.
+    public mutating func setMaximumSize(_ w: WindowID, width: Double, height: Double) {
+        guard desk(of: w) != nil else { return }
+        let old = maxs[w] ?? (.infinity, .infinity)
+        maxs[w] = (width > 0 ? width : old.w, height > 0 ? height : old.h)
+    }
 
     /// The mouse resized a Tiled Window from `before` to `after`: the splits follow the edges that moved.
     /// Measured against where the Window was, not its tile: an app may sit smaller or bigger than its tile.
@@ -269,27 +268,32 @@ public struct World {
         guard let n = desk(of: w), let d = desks[n], d.layout == .dwindle, let tree = d.live, let old = tiles(d)[w] else { return }
         let new = Rect(old.x + after.x - before.x, old.y + after.y - before.y,
                        old.w + after.w - before.w, old.h + after.h - before.h)
-        desks[n]!.tree = tree.resizing(w, from: old, to: new, in: tileArea(d), min: minimum)
+        desks[n]!.tree = tree.resizing(w, from: old, to: new, in: tileArea(d), cap: cap)
     }
 
-    /// The mouse dropped a Tiled Window at a point: it swaps with the Tiled Window there,
-    /// or joins the Active Desk of another Monitor if it landed on none.
+    /// The mouse let go of a Tiled Window it moved or resized; `before` is its frame when the mouse went down.
+    /// A resize leaves the opposite edge where it was, and moves the splits. Anything else was a move, even if
+    /// the size changed on the way (Rex takes back the size it last had on the Monitor it is dragged to).
+    public mutating func released(_ w: WindowID, from before: Rect, to after: Rect, atX x: Double, y: Double) {
+        let sized = abs(after.w - before.w) > 2 || abs(after.h - before.h) > 2
+        let pinned = (abs(after.x - before.x) <= 2 || abs(after.maxX - before.maxX) <= 2)
+            && (abs(after.y - before.y) <= 2 || abs(after.maxY - before.maxY) <= 2)
+        if sized, pinned { resized(w, from: before, to: after) } else { dropped(w, atX: x, y: y) }
+    }
+
+    /// The mouse dropped a Tiled Window at a point. On its own Desk it swaps with the Tiled Window there. On
+    /// another Monitor it joins that one's Active Desk, beside the Window it was dropped on, as `move` does:
+    /// trading places sent a Window nobody touched off to the other Desk.
     public mutating func dropped(_ w: WindowID, atX x: Double, y: Double) {
         guard let n = desk(of: w), desks[n]!.tree?.contains(w) == true,
               let m = monitors.first(where: { $0.frame.contains(x, y) }), let k = active[m.id], let d = desks[k] else { return }
-        if d.layout == .dwindle, let t = tiles(d).first(where: { $0.key != w && $0.value.contains(x, y) })?.key {
-            desks[n]!.tree = desks[n]!.tree!.swapping(w, t)
-            guard k != n else { return }
-            desks[k]!.tree = desks[k]!.tree!.swapping(w, t)
-            desks[n]!.history = desks[n]!.history.map { $0 == w ? t : $0 }
-            desks[k]!.history = desks[k]!.history.map { $0 == t ? w : $0 }
-            desks[n]!.fullscreen = nil
-        } else if k != n {
-            transfer(w, from: n, to: k)
-        } else {
+        let t = d.layout == .dwindle ? tiles(d).first { $0.key != w && $0.value.contains(x, y) }?.key : nil
+        guard k != n else {
+            if let t { desks[n]!.tree = desks[n]!.tree!.swapping(w, t) }
             return
         }
-        touch(w, on: k)
+        if let t { touch(t, on: k) }
+        transfer(w, from: n, to: k)
         show(k)
     }
 
@@ -339,10 +343,15 @@ public struct World {
                 touch(t, on: n)
             } else if let m = neighbourMonitor(dir) {
                 show(active[m]!)
+            } else if let f = desks[n]!.history.first(where: desks[n]!.floating.contains), f != focusedWindow {
+                // Nothing that way at all: the Floating Window used last. One centred over a single Tiled Window is in
+                // no direction, and when its app will not come forward unfocused (Zed) the mouse cannot reach it either.
+                touch(f, on: n)
             }
         case .move(let dir):
-            guard let w = focusedWindow, let tree = desks[n]!.tree, tree.contains(w) else { return }
-            if let t = neighbour(of: w, dir, on: n), tree.contains(t) {
+            // A Floating Window has no tile to swap: it can still go to the next Monitor.
+            guard let w = focusedWindow else { return }
+            if let tree = desks[n]!.tree, tree.contains(w), let t = neighbour(of: w, dir, on: n), tree.contains(t) {
                 desks[n]!.tree = tree.swapping(w, t)
             } else if let m = neighbourMonitor(dir) {
                 transfer(w, from: n, to: active[m]!)
@@ -369,21 +378,25 @@ public struct World {
         case .fullscreenToggle:
             guard let w = focusedWindow else { return }
             desks[n]!.fullscreen = desks[n]!.fullscreen == w ? nil : w
-        case .exec, .reload:
+        case .exec, .reload, .pauseToggle:
             break  // the shell's job
         }
     }
 
     // MARK: Internals
 
-    private func minimum(_ w: WindowID) -> Node.Size {
-        mins[w].map { ($0.w + config.gapInner, $0.h + config.gapInner) } ?? (0, 0)
-    }
-
     private func tileArea(_ d: Desk) -> Rect { frame(d.monitor).inset(config.gapOuter - config.gapInner / 2) }
 
     /// Dwindle tiles of a Desk before the inner gap is cut out of each: they touch, which is what navigation wants.
-    private func tiles(_ d: Desk) -> [WindowID: Rect] { d.live?.frames(in: tileArea(d), min: minimum) ?? [:] }
+    private func cap(_ w: WindowID) -> Node.Size {
+        maxs[w].map { ($0.w + config.gapInner, $0.h + config.gapInner) } ?? (.infinity, .infinity)
+    }
+
+    /// The Windows that take up room: not placeholders, and not native fullscreen (their tile is free for the others
+    /// meanwhile; the tree itself is untouched, so they get it back on exit).
+    private func tiled(_ d: Desk) -> Node? { native.isEmpty ? d.live : d.live?.keeping { !native.contains($0) } }
+
+    private func tiles(_ d: Desk) -> [WindowID: Rect] { tiled(d)?.frames(in: tileArea(d), cap: cap) ?? [:] }
 
     private func has(_ m: MonitorID) -> Bool { monitors.contains { $0.id == m } }
     private func frame(_ m: MonitorID) -> Rect { monitors.first { $0.id == m }!.frame }
@@ -446,6 +459,7 @@ public struct World {
     /// Adds `w` to Desk `n` as its most recently focused Window. Tiled: splits the Desk's front Tiled Window
     /// along its longer side and takes the right/bottom half.
     private mutating func insert(_ w: WindowID, into n: Int, floating: Bool) {
+        maxs[w] = nil  // learnt in another place, maybe while it was still settling there: found again if true
         var d = desks[n]!
         if floating {
             d.floating.append(w)

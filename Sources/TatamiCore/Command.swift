@@ -11,6 +11,7 @@ public enum Command: Equatable, Sendable {
     case fullscreenToggle
     case exec(String)
     case reload
+    case pauseToggle
 
     public static let deskNumbers = 1...10
 
@@ -34,6 +35,7 @@ public enum Command: Equatable, Sendable {
         case ("fullscreen", "toggle"): self = .fullscreenToggle
         case ("exec", _): guard !arg.isEmpty else { return nil }; self = .exec(rest)
         case ("reload", ""): self = .reload
+        case ("pause", "toggle"): self = .pauseToggle
         default: return nil
         }
     }

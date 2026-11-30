@@ -31,20 +31,28 @@ final class Daemon {
     private var quits: [pid_t: NSKeyValueObservation] = [:]
     private var shown = Layout()  // what the last reconcile asked for
     private var dragged: Set<WindowID> = []  // Tiled Windows the mouse moved or resized, settled on mouse-up
+    private var native: Set<WindowID> = []  // in macOS native fullscreen: its Space shows no borders
     private var dragStart: [WindowID: Rect] = [:]  // where each Window was when the mouse went down on it
     private var quietUntil = Date.distantPast  // after a close, macOS picks its own next window: not a Follow
-    private var lastHover = Date.distantPast
+    private var rest: DispatchWorkItem?  // the pending look at where the mouse came to rest
     private var lastMouseMove = Date.distantPast
     /// When a hover asked macOS to focus each Window, until macOS confirms it.
     private var hovered: [WindowID: Date] = [:]
+    /// When tatami last took focus away from each Window by itself (a Desk switch, a focus command, a Window opening).
+    private var left: [WindowID: Date] = [:]
     /// When each dialog or panel opened: its app focusing it right then is part of opening, not focus from outside.
     private var born: [WindowID: Date] = [:]
+    /// Windows the user toggled float on: tatami no longer floats those by itself.
+    private var byHand: Set<WindowID> = []
     private let borders = Borders()
+    private var paused = false  // tatami keeps running but moves nothing, and gives the hotkeys back
     private lazy var statusBar = StatusBar { [unowned self] line in
         let result = execute(line)
         if !result.hasPrefix("ok") { log(result) }
     }
     private var actual: [WindowID: Rect] = [:]  // where shown Windows really are, as the workers report it
+    private static let staleFocus = 0.3
+    private static let restTime = 0.02
     private var settled = false  // false until macOS reports the focused Window at start (or 2 s pass)
 
     init() throws {
@@ -91,9 +99,17 @@ final class Daemon {
             world.setMonitors(Daemon.monitors())
             parkCorner = Daemon.corner()
             monitorRects = world.monitors.map(\.frame)
-            workers.values.forEach { $0.repark() }
+            workers.values.forEach { $0.repark(); $0.rescan() }
             reconcile()
         })
+        // Windows are only found when on screen. A tatami started with the lid closed or the screen asleep found
+        // none, and stayed that way after waking up: look again whenever the screen comes back.
+        let rescan: (Notification) -> Void = { [unowned self] _ in workers.values.forEach { $0.rescan() } }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            keep.append(ws.addObserver(forName: name, object: nil, queue: .main, using: rescan))
+        }
+        keep.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: rescan))
         // Whatever macOS has focused right now must not pull a hidden Desk of the saved arrangement into view.
         quietUntil = Date() + 3
         // Until a Window reports focus, the focused Monitor is the one the cursor is on.
@@ -167,12 +183,24 @@ final class Daemon {
             world.setLayouts(file.layouts)
             world.setPins(file.pins)
             registerHotkeys()
+        case .pauseToggle:
+            paused.toggle()
+            if paused {
+                // Parked Windows come back on-screen so all of them are reachable; the rest stay where they are.
+                let group = DispatchGroup()
+                workers.values.forEach { $0.restore(in: group) }
+                updateBorders()
+            } else {
+                for id in owner.keys { owner[id]?.forgetPlacement(id) }  // Windows moved meanwhile go back to their tiles
+            }
+            registerHotkeys()
         case .exec(let line):
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             p.arguments = ["-c", line]
             do { try p.run() } catch { return "exec failed: \(error.localizedDescription)" }
         default:
+            if case .floatToggle = command, let w = world.focusedWindow { byHand.insert(w) }
             world.apply(command)
         }
         reconcile(warp: true)
@@ -189,7 +217,8 @@ final class Daemon {
     }
 
     private func registerHotkeys() {
-        let binds = file.binds
+        statusBar.binds = file.binds.map { ($0.keys, $0.command) }
+        let binds = paused ? file.binds.filter { $0.command == .pauseToggle } : file.binds  // so a bind can resume
         let refused = Hotkeys.register(binds.map(\.keys)) { [unowned self] i in
             let result = perform(binds[i].command)
             if result != "ok" { log(result) }
@@ -229,7 +258,7 @@ final class Daemon {
 
     private func handle(_ event: WindowEvent) {
         if case .frame = event {} else { debug("event \(event) mouse=\(NSEvent.pressedMouseButtons)") }
-        var warp = false
+        var warp = false, stale = false
         switch event {
         case .opened(let id, let worker, let frame, let title, let floating, let initial):
             guard workers[worker.app.processIdentifier] === worker else { return }
@@ -237,17 +266,18 @@ final class Daemon {
             actual[id] = frame
             titles[id] = title
             world.observed(id, at: frame)
+            // A dialog or panel gets focus from its app, or not at all: tatami follows, never decides. Forcing it took
+            // focus from a password field for its Caps Lock indicator, which then closed and reopened in a loop.
+            if floating { born[id] = Date() }
             // Part of the arrangement saved last time? Then it goes back to exactly where it was.
             if let saved = claim(app: Daemon.key(worker.app), title: title, id: id),
                world.adopt(saved.id, as: id, floating: floating || saved.floating) { break }
             let rule = file.rules.first { $0.app == worker.app.localizedName || $0.app == worker.app.bundleIdentifier }?.action
             var desk = rejoin.removeValue(forKey: id)
             if desk == nil, case .desk(let n)? = rule { desk = n }
-            // At first start each open Window joins the Active Desk of its Monitor.
-            if desk == nil, initial { desk = world.activeDesk(on: monitor(at: frame)) }
-            // A dialog or panel gets focus from its app, or not at all: tatami follows, never decides. Forcing it took
-            // focus from a password field for its Caps Lock indicator, which then closed and reopened in a loop.
-            if floating { born[id] = Date() }
+            // At first start each open Window joins the Active Desk of its Monitor. So does a dialog or panel whenever
+            // it opens: it belongs where its app shows it, not on the Monitor the mouse happens to have focus on.
+            if desk == nil, initial || floating { desk = world.activeDesk(on: monitor(at: frame)) }
             world.open(id, floating: floating || rule == .float, desk: desk, focus: !initial && !floating)
         case .closed(let id):
             // Also reached by Hide and minimize: remember the Desk so the Window rejoins it.
@@ -257,7 +287,10 @@ final class Daemon {
             actual[id] = nil
             dragged.remove(id)
             hovered[id] = nil
+            left[id] = nil
             born[id] = nil
+            byHand.remove(id)
+            native.remove(id)
             if osFocus == id { osFocus = nil }
             quietUntil = Date() + 0.5
             world.close(id)
@@ -268,11 +301,18 @@ final class Daemon {
             if id == osFocus { hovered[id] = nil } else if Date().timeIntervalSince(hovered[id] ?? .distantPast) < 1 {
                 return debug("late confirmation of the hover on \(id) ignored")
             }
+            // Late news too: focus on a Window tatami itself took focus from a moment ago. Desk 3 and straight back to
+            // 1, and the Window of Desk 3 reports focus (apps do so two or three times) once Desk 1 shows again.
+            // Followed, that brought Desk 3 back, until the next report showed Desk 1 once more: the Desks flashed.
+            // Unlike a hover this is answered: macOS may really be on that Window (a slow app takes the focus call
+            // late), so reconcile asks again for the one tatami wants.
+            // ponytail: `staleFocus` window; a real switch back to the Window just left (app switcher) that fast is refused.
+            stale = id != osFocus && Date().timeIntervalSince(left[id] ?? .distantPast) < Daemon.staleFocus
             // Focus tatami did not ask for (app switcher, launcher shortcut, Dock): the cursor follows it,
             // like after a tatami focus command. After a click the cursor is already inside, so nothing moves.
             // Never while the mouse is in use: an app answering a hover by focusing another of its windows
             // would pull the cursor out of the user's hand.
-            warp = settled && id != osFocus && Date().timeIntervalSince(born[id] ?? .distantPast) > 1
+            warp = settled && id != osFocus && !stale && Date().timeIntervalSince(born[id] ?? .distantPast) > 1
             if warp, Date().timeIntervalSince(lastMouseMove) < 0.7 {
                 warp = false
                 log("focus went to window \(id) of \(owner[id]?.app.localizedName ?? "?") while the mouse was on \(osFocus.map(String.init) ?? "nothing"); cursor left alone")
@@ -283,14 +323,17 @@ final class Daemon {
             osFocus = id
             // Closing a Window never jumps Desk: right after a close, a Window on a hidden Desk getting focus
             // is macOS choosing, not the user. Skip it and let reconcile put focus back where tatami wants it.
-            if !(shown.hidden.contains(id) && (Date() < quietUntil || quit)) { world.focus(window: id) }
+            if stale && shown.hidden.contains(id) { debug("late focus on \(id), which tatami just left: not followed") }
+            if !(shown.hidden.contains(id) && (Date() < quietUntil || quit || stale)) { world.focus(window: id) }
         case .changed(let id):
-            if NSEvent.pressedMouseButtons & 1 != 0 { dragged.insert(id) }
-        case .minimum(let id, let width, let height):
-            world.setMinimumSize(id, width: width, height: height)
+            if !paused, NSEvent.pressedMouseButtons & 1 != 0 { dragged.insert(id) }
+        case .maximum(let id, let width, let height):
+            world.setMaximumSize(id, width: width, height: height)
         case .fixed(let id):
-            world.float(id)
+            // Tiled by hand, it stays tiled, short of its tile or not (Rex's Settings window floated straight back).
+            if !byHand.contains(id) { world.float(id) }
         case .nativeFullscreen(let id, let on):
+            if on { native.insert(id) } else { native.remove(id) }
             world.setNativeFullscreen(id, on)
         case .title(let id, let title):
             titles[id] = title
@@ -301,11 +344,15 @@ final class Daemon {
             world.observed(id, at: frame)
             return updateBorders()
         }
-        reconcile(warp: warp)
+        reconcile(warp: warp, reasserting: stale)
     }
 
     /// Borders on Tiled and Floating Windows of Active Desks; none in Fullscreen.
     private func updateBorders() {
+        // A native fullscreen Window has a Space of its own, and the overlays of the Desk's other Windows would show in it.
+        guard !paused, !(shown.focused.map { native.contains($0) } ?? false) else {
+            return borders.update(frames: [:], focused: nil, width: 0, active: 0, inactive: 0)
+        }
         var frames: [WindowID: Rect] = [:]
         for id in Set(shown.frames.keys).union(shown.floating).subtracting(shown.fullscreen) { frames[id] = actual[id] }
         borders.update(frames: frames, focused: shown.focused, width: file.borderWidth,
@@ -314,20 +361,38 @@ final class Daemon {
 
     // MARK: Mouse
 
-    /// Focus follows mouse, without raising.
+    /// The mouse moved. Focus follows it once it rests, not while it travels: on the way from a Window to its menu
+    /// bar it crosses other apps' Windows, and each one it focused put its own menus up there instead.
+    /// ponytail: fixed `restTime`; a pause that long over a Window on the way still focuses it. Make it a config key
+    /// if it needs tuning per user.
     private func hover() {
         lastMouseMove = Date()
-        guard file.focusFollowsMouse, NSEvent.pressedMouseButtons == 0, let p = CGEvent(source: nil)?.location else { return }
+        rest?.cancel()
+        guard !paused, file.focusFollowsMouse else { return }
+        let item = DispatchWorkItem { [unowned self] in rested() }
+        rest = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Daemon.restTime, execute: item)
+    }
+
+    /// Focus follows mouse, without raising.
+    private func rested() {
+        guard !paused, NSEvent.pressedMouseButtons == 0, let p = CGEvent(source: nil)?.location else { return }
         // Cheap way out: still over the focused Tiled Window, and nothing can be above it (no Floating Window, and
         // not an Accordion, where the focused Window may sit behind another).
         if shown.floating.isEmpty, world.layoutKind(ofDesk: world.focusedDesk) != .accordion,
            let f = shown.focused, shown.frames[f]?.contains(p.x, p.y) == true { return }
-        guard Date().timeIntervalSince(lastHover) > 0.03 else { return }
-        lastHover = Date()
-
-        // A window tatami does not manage counts as nothing being there.
+        // A window tatami does not manage counts as nothing being there. Unless its app laid it over one of its own
+        // Windows (an invisible panel covering all of it, a dropdown, a tooltip): then the mouse is on that Window.
         let stack = windowsFrontToBack()
-        if var id = stack.first(where: { $0.bounds.contains(p) })?.id, owner[id] != nil {
+        var top = stack.first { $0.bounds.contains(p) }
+        // On an open menu the mouse is choosing an item: focusing the Window underneath (of another app, or another
+        // one of the menu's own app) closed the menu before the item could be reached.
+        if top?.menu == true { return }
+        if let t = top, owner[t.id] == nil {
+            top = stack.first { $0.bounds.contains(p) && owner[$0.id] != nil }
+                .flatMap { owner[$0.id]!.app.processIdentifier == t.pid ? $0 : nil }
+        }
+        if var id = top?.id, owner[id] != nil {
             // In an Accordion the Windows behind peek out from under the one on top. Hovering such an edge must not
             // take focus from the Window you see: only a click brings another one forward. So the mouse anywhere
             // on an Accordion counts as being on whichever of its Windows is on top.
@@ -336,6 +401,12 @@ final class Daemon {
                 id = stack.first { stacked.contains($0.id) }?.id ?? id
             }
             guard let worker = owner[id], id != world.focusedWindow, !shown.hidden.contains(id) else { return }
+            // Between a Window and a dialog or panel of its own app, the app decides, as when the panel opened. Rex's
+            // dropdowns are panels it gives the keyboard: the mouse, still over the window on its way to one, took
+            // the keyboard back and the dropdown closed.
+            // ponytail: also covers windows that float for not being resizable (a Settings window): to or from another
+            // window of their app they need a click. Tell them apart by subrole if that gets in the way.
+            if let had = osFocus, owner[had] === worker, born[id] != nil || born[had] != nil { return }
             let previous = osFocus.flatMap { old in owner[old].map { (pid: $0.app.processIdentifier, window: old) } }
             debug("hover focuses \(id), was \(String(describing: osFocus))")
             osFocus = id
@@ -351,15 +422,17 @@ final class Daemon {
         }
     }
 
-    /// Windows on screen, front to back: normal ones and those above them up to the Dock (panels, system prompts).
+    /// Windows on screen, front to back: normal ones and those above them up to the Dock (panels, system prompts),
+    /// and open menus (menu bar dropdowns, context menus, their submenus), which sit far above the Dock.
     /// A prompt is not a window tatami manages, but the mouse over it is not on the Window underneath either.
-    private func windowsFrontToBack() -> [(id: WindowID, bounds: CGRect)] {
+    private func windowsFrontToBack() -> [(id: WindowID, pid: pid_t, bounds: CGRect, menu: Bool)] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] ?? []
+        let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
         return list.compactMap { w in
-            guard let layer = w[kCGWindowLayer] as? Int, (0..<Int(CGWindowLevelForKey(.dockWindow))).contains(layer),
+            guard let layer = w[kCGWindowLayer] as? Int, layer == menuLevel || (0..<Int(CGWindowLevelForKey(.dockWindow))).contains(layer),
                   w[kCGWindowAlpha] as? Double ?? 1 > 0, let id = w[kCGWindowNumber] as? WindowID, let bounds = w[kCGWindowBounds],
                   let r = CGRect(dictionaryRepresentation: bounds as! CFDictionary) else { return nil }
-            return (id, r)
+            return (id, w[kCGWindowOwnerPID] as? pid_t ?? 0, r, layer == menuLevel)
         }
     }
 
@@ -372,11 +445,7 @@ final class Daemon {
             worker.frame(of: id) { [unowned self] got in
                 guard let got, let cursor = CGEvent(source: nil)?.location else { return }
                 debug("drag settled \(id): \(before) -> \(got), cursor \(cursor)")
-                if abs(got.w - before.w) > 2 || abs(got.h - before.h) > 2 {
-                    world.resized(id, from: before, to: got)
-                } else {
-                    world.dropped(id, atX: cursor.x, y: cursor.y)
-                }
+                world.released(id, from: before, to: got, atX: cursor.x, y: cursor.y)
                 worker.forgetPlacement(id)  // also snaps it back if nothing changed
                 reconcile()
             }
@@ -393,23 +462,27 @@ final class Daemon {
     // MARK: Reconciler
 
     /// Tell every worker where its Windows belong; each one skips what is already in place.
-    private func reconcile(warp: Bool = false) {
+    /// `reasserting`: answering late news of focus on a Window tatami left, which is not leaving it again.
+    private func reconcile(warp: Bool = false, reasserting: Bool = false) {
         let layout = world.layout
         shown = layout
+        showStatus(layout)
+        guard !paused else { return }
         for (id, frame) in layout.frames {
             owner[id]?.place(id, .frame(frame))
             actual[id] = frame  // optimistic; the worker corrects it if the app disagrees
         }
-        for id in layout.floating { owner[id]?.place(id, .free) }
+        for id in layout.floating { if let m = world.monitorFrame(of: id) { owner[id]?.place(id, .free(on: m)) } }
         for id in layout.hidden {
             owner[id]?.place(id, .parked)
             actual[id] = nil
         }
         updateBorders()
-        statusBar.show(desks: world.monitors.compactMap { world.activeDesk(on: $0.id) }, focused: world.focusedDesk)
         if settled, layout.focused != osFocus {
             let previous = osFocus.flatMap { old in owner[old].map { (pid: $0.app.processIdentifier, window: old) } }
             debug("reconcile focuses \(String(describing: layout.focused)), macOS had \(String(describing: osFocus))")
+            // Not while reasserting: an app that keeps taking focus back gets it once the first leave is old enough.
+            if let old = osFocus, !reasserting { left[old] = Date() }
             osFocus = layout.focused
             if let f = layout.focused {
                 // Its raise may bury a Floating Window: put that right at once, not at the next check.
@@ -431,6 +504,16 @@ final class Daemon {
         scheduleRestack()
     }
 
+    private func showStatus(_ layout: Layout) {
+        let numbers = Command.deskNumbers
+        statusBar.show(StatusBar.State(
+            active: world.monitors.compactMap { world.activeDesk(on: $0.id) }, focused: world.focusedDesk,
+            counts: Dictionary(uniqueKeysWithValues: numbers.map { ($0, world.windows(onDesk: $0).count) }),
+            accordion: Set(numbers.filter { world.layoutKind(ofDesk: $0) == .accordion }),
+            window: layout.focused.map { (layout.floating.contains($0), layout.fullscreen.contains($0)) },
+            paused: paused))
+    }
+
     // MARK: Accordion stacking
 
     private var restacking: DispatchWorkItem?
@@ -449,6 +532,7 @@ final class Daemon {
     /// Window sits above the next. macOS brings one window forward at a time (a click, a focus), which can bury
     /// the ones in between: bring those forward again, from the far ones to the front one.
     private func restack() {
+        guard !paused else { return }
         guard NSEvent.pressedMouseButtons == 0 else { return scheduleRestack() }  // not in the middle of a drag
         let depth = Dictionary(windowsFrontToBack().enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
         var raise: [WindowID] = [], order: [WindowID] = []
@@ -601,8 +685,15 @@ final class Daemon {
 let debugging = ProcessInfo.processInfo.environment["TATAMI_DEBUG"] != nil
 func debug(_ message: @autoclosure () -> String) { if debugging { log(message()) } }
 
+/// With milliseconds: what arrives late, and how late, is what most focus bugs come down to.
+private let timestamps: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions.insert(.withFractionalSeconds)
+    return f
+}()
+
 func log(_ message: String) {
     // Timestamps in the log file, not in front of CLI errors on a terminal.
-    let time = isatty(2) == 0 ? ISO8601DateFormatter().string(from: Date()) + " " : ""
+    let time = isatty(2) == 0 ? timestamps.string(from: Date()) + " " : ""
     FileHandle.standardError.write(Data("\(time)tatami: \(message)\n".utf8))
 }

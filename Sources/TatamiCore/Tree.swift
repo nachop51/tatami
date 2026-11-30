@@ -37,40 +37,36 @@ indirect enum Node: Equatable, Codable {
 
     typealias Size = (w: Double, h: Double)
 
-    /// The smallest area the subtree can take, given each Window's minimum size.
-    func minSize(_ m: (WindowID) -> Size) -> Size {
-        switch self {
-        case .leaf(let w): return m(w)
-        case .split(let axis, _, let a, let b):
-            let x = a.minSize(m), y = b.minSize(m)
-            return axis == .sideBySide ? (x.w + y.w, max(x.h, y.h)) : (max(x.w, y.w), x.h + y.h)
-        }
-    }
-
-    /// The two halves of a split of `r`: by ratio, then pushed so each side gets at least its minimum.
-    private static func halves(_ axis: Axis, _ ratio: Double, _ a: Node, _ b: Node, in r: Rect, _ m: (WindowID) -> Size) -> (Rect, Rect) {
-        let ma = a.minSize(m), mb = b.minSize(m)
+    /// The two halves of a split of `r`, by ratio. One exception: a half that is a single Window which stops
+    /// growing short of it (`cap`, infinite without one) is cut to that size, and the other half takes the rest.
+    /// Nothing else is weighed: a window that will not shrink to its half overlaps its neighbour.
+    // ponytail: only a Window alone in its half; a capped Window deeper in the tree keeps its hole.
+    private static func halves(_ axis: Axis, _ ratio: Double, _ a: Node, _ b: Node, in r: Rect, _ cap: (WindowID) -> Size) -> (Rect, Rect) {
+        func limit(_ n: Node) -> Size { if case .leaf(let w) = n { return cap(w) } else { return (.infinity, .infinity) } }
+        let ca = limit(a), cb = limit(b)
         if axis == .sideBySide {
-            let w = max(min(max(r.w * ratio, ma.w), r.w - mb.w), 0)
+            var w = r.w * ratio
+            if ca.w < w { w = ca.w } else if cb.w < r.w - w { w = r.w - cb.w }
             return (Rect(r.x, r.y, w, r.h), Rect(r.x + w, r.y, r.w - w, r.h))
         }
-        let h = max(min(max(r.h * ratio, ma.h), r.h - mb.h), 0)
+        var h = r.h * ratio
+        if ca.h < h { h = ca.h } else if cb.h < r.h - h { h = r.h - cb.h }
         return (Rect(r.x, r.y, r.w, h), Rect(r.x, r.y + h, r.w, r.h - h))
     }
 
-    func frames(in r: Rect, min m: (WindowID) -> Size = { _ in (0, 0) }) -> [WindowID: Rect] {
+    func frames(in r: Rect, cap: (WindowID) -> Size = { _ in (.infinity, .infinity) }) -> [WindowID: Rect] {
         switch self {
         case .leaf(let w): return [w: r]
         case .split(let axis, let ratio, let a, let b):
-            let (ra, rb) = Node.halves(axis, ratio, a, b, in: r, m)
-            return a.frames(in: ra, min: m).merging(b.frames(in: rb, min: m)) { x, _ in x }
+            let (ra, rb) = Node.halves(axis, ratio, a, b, in: r, cap)
+            return a.frames(in: ra, cap: cap).merging(b.frames(in: rb, cap: cap)) { x, _ in x }
         }
     }
 
     /// `w` was dragged from `old` to `new`: every split whose boundary is an edge that moved follows it.
-    func resizing(_ w: WindowID, from old: Rect, to new: Rect, in r: Rect, min m: (WindowID) -> Size) -> Node {
+    func resizing(_ w: WindowID, from old: Rect, to new: Rect, in r: Rect, cap: (WindowID) -> Size) -> Node {
         guard case .split(let axis, var ratio, let a, let b) = self else { return self }
-        let (ra, rb) = Node.halves(axis, ratio, a, b, in: r, m)
+        let (ra, rb) = Node.halves(axis, ratio, a, b, in: r, cap)
         let first = a.contains(w)
         // The boundary is the first half's far edge and the second half's near edge.
         let (was, now, origin, length) = axis == .sideBySide
@@ -81,8 +77,8 @@ indirect enum Node: Equatable, Codable {
             ratio = min(max((now - origin) / length, 0.1), 0.9)
         }
         return .split(axis, ratio: ratio,
-                      first ? a.resizing(w, from: old, to: new, in: ra, min: m) : a,
-                      first ? b : b.resizing(w, from: old, to: new, in: rb, min: m))
+                      first ? a.resizing(w, from: old, to: new, in: ra, cap: cap) : a,
+                      first ? b : b.resizing(w, from: old, to: new, in: rb, cap: cap))
     }
 
     /// Rebuild the tree leaf by leaf; a leaf mapped to nil is removed and its sibling takes the parent's place.

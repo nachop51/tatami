@@ -268,28 +268,46 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(Command("fullscreen toggle"), .fullscreenToggle)
         XCTAssertEqual(Command("exec open -a Ghostty"), .exec("open -a Ghostty"))
         XCTAssertEqual(Command("reload"), .reload)
+        XCTAssertEqual(Command("pause toggle"), .pauseToggle)
         for bad in ["", "desk 0", "desk 11", "focus", "focus north", "exec", "reload now", "dance"] {
             XCTAssertNil(Command(bad), bad)
         }
     }
 
-    // MARK: Minimum size, mouse, native fullscreen
+    // MARK: Mouse, native fullscreen
 
-    func testMinimumSizeGrowsTileAndShrinksSibling() {
-        var w = world()
-        w.open(1); w.open(2)
-        w.setMinimumSize(2, width: 700, height: 100)
-        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 300, 600), 2: Rect(300, 0, 700, 600)])
+    func testMoveTakesAFloatingWindowToTheNextMonitor() {
+        var w = world([a, b])
+        w.open(1); w.open(9, floating: true)
+        w.apply(.move(.right))
+        XCTAssertEqual(w.monitorFrame(of: 9), b.frame)
+        XCTAssertEqual(w.layout.floating, [9])
+        XCTAssertEqual(w.focusedWindow, 9)
+        XCTAssertEqual(w.monitorFrame(of: 1), a.frame)
     }
 
-    func testWindowThatCannotFitFloats() {
+    func testFocusAtADeadEndReachesACentredFloatingWindow() {
+        var w = world()
+        w.open(9, floating: true); w.observed(9, at: Rect(200, 100, 600, 400))  // centred: in no direction from 1
+        w.open(1)
+        XCTAssertEqual(w.focusedWindow, 1)
+        w.apply(.focus(.left))
+        XCTAssertEqual(w.focusedWindow, 9)
+        w.apply(.focus(.left))  // and back
+        XCTAssertEqual(w.focusedWindow, 1)
+    }
+
+    func testWindowThatStopsGrowingLeavesTheRestToItsNeighbour() {
         var w = world()
         w.open(1); w.open(2)
-        w.setMinimumSize(1, width: 600, height: 100)
-        w.setMinimumSize(2, width: 600, height: 100)  // 1200 > 1000
-        XCTAssertEqual(w.layout.floating, [2])
-        XCTAssertEqual(w.layout.frames, [1: full])
-        XCTAssertEqual(w.focusedWindow, 2)
+        w.setMaximumSize(2, width: 300, height: 0)
+        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 700, 600), 2: Rect(700, 0, 300, 600)])
+        w.observed(2, at: Rect(600, 0, 400, 600))  // it grew after all: that was no maximum
+        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 500, 600), 2: Rect(500, 0, 500, 600)])
+        w.setMaximumSize(1, width: 300, height: 0)
+        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 300, 600), 2: Rect(300, 0, 700, 600)])
+        w.open(3)  // 3 splits 2: 1 is still alone in its half
+        XCTAssertEqual(w.layout.frames[1], Rect(0, 0, 300, 600))
     }
 
     func testMouseResizeUpdatesSplitRatio() {
@@ -349,22 +367,34 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(w.layout.frames[1], Rect(500, 300, 500, 300))
     }
 
+    func testWindowThatChangesSizeWhileDraggedToAnotherMonitorStillMoves() {
+        var w = world([a, b])
+        w.open(1); w.open(2)
+        // Dragged by its title bar from A to B, where its app gave it another size: no edge stayed put.
+        w.released(2, from: Rect(500, 0, 500, 600), to: Rect(1200, 80, 800, 600), atX: 1500, y: 100)
+        XCTAssertEqual(w.layout.frames, [1: full, 2: Rect(1000, 0, 1000, 600)])
+        // Its left edge dragged: the right one stayed, so that is a resize.
+        w.open(3)
+        w.released(3, from: Rect(1500, 0, 500, 600), to: Rect(1400, 0, 600, 600), atX: 1400, y: 300)
+        XCTAssertEqual(w.layout.frames[3], Rect(1400, 0, 600, 600))
+    }
+
     func testMouseDropOnAnotherMonitor() {
         var w = world([a, b])
         w.open(1); w.open(2)
         w.dropped(2, atX: 1500, y: 300)  // empty Desk there: joins it
         XCTAssertEqual(w.layout.frames, [1: full, 2: Rect(1000, 0, 1000, 600)])
         XCTAssertEqual(w.focusedMonitor, "B")
-        w.dropped(2, atX: 100, y: 100)  // onto 1: they trade Desks
-        XCTAssertEqual(w.layout.frames, [2: full, 1: Rect(1000, 0, 1000, 600)])
+        w.dropped(2, atX: 100, y: 100)  // onto 1: it joins 1's Desk beside it, 1 stays
+        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 500, 600), 2: Rect(500, 0, 500, 600)])
         XCTAssertEqual(w.focusedWindow, 2)
     }
 
-    func testNativeFullscreenKeepsTile() {
+    func testNativeFullscreenFreesItsTileUntilItExits() {
         var w = world()
         w.open(1); w.open(2)
         w.setNativeFullscreen(2, true)
-        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 500, 600)])
+        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 1000, 600)])
         w.setNativeFullscreen(2, false)
         XCTAssertEqual(w.layout.frames[2], Rect(500, 0, 500, 600))
     }
