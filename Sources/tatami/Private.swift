@@ -22,6 +22,14 @@ private func SLPSPostEventRecordTo(_ psn: inout ProcessSerialNumber, _ bytes: Un
 @_silgen_name("SLSWindowIteratorAdvance") private func SLSWindowIteratorAdvance(_ iterator: CFTypeRef) -> Bool
 @_silgen_name("SLSWindowIteratorGetCornerRadii") private func SLSWindowIteratorGetCornerRadii(_ iterator: CFTypeRef) -> Unmanaged<CFArray>?
 
+@_silgen_name("SLSCopySpacesForWindows") private func SLSCopySpacesForWindows(_ cid: Int32, _ mask: Int32, _ windows: CFArray) -> CFArray
+
+/// Whether a window is on no Space at all: ordered out, though it still exists. The window list tells that apart
+/// from a window on another Space only this way.
+func isOnNoSpace(_ window: UInt32) -> Bool {
+    (SLSCopySpacesForWindows(SLSMainConnectionID(), 7 /* every kind of Space */, [window] as CFArray) as? [Int] ?? []).isEmpty
+}
+
 /// A window's corner radius, so its border can hug it. No public API reports it.
 func cornerRadius(of window: UInt32) -> CGFloat? {
     let iterator = SLSWindowQueryResultCopyWindows(SLSWindowQueryWindows(SLSMainConnectionID(), [window] as CFArray, 1))

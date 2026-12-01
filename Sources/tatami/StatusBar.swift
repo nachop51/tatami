@@ -10,6 +10,7 @@ final class StatusBar: NSObject, NSMenuDelegate {
         var focused = 1
         var counts: [Int: Int] = [:]  // Windows per Desk
         var accordion: Set<Int> = []
+        var orientation: Bool?  // what `split toggle` turns, true left to right; nil if nothing
         var window: (floating: Bool, fullscreen: Bool)?  // the focused Window; nil if there is none
         var paused = false
     }
@@ -19,6 +20,8 @@ final class StatusBar: NSObject, NSMenuDelegate {
     private var state = State()
     /// The config's binds, for the key hints next to menu items.
     var binds: [(keys: String, command: Command)] = []
+    /// Why the last reload was refused (the running config stayed); nil once a reload succeeds.
+    var configError: String? { didSet { show(state) } }
 
     /// `run` executes a tatami command line ("reload", "desk 2", "stop").
     init(run: @escaping (String) -> Void) {
@@ -34,7 +37,7 @@ final class StatusBar: NSObject, NSMenuDelegate {
         self.state = state
         let dim: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.secondaryLabelColor]
         let title = NSMutableAttributedString()
-        if !AXIsProcessTrusted() { title.append(NSAttributedString(string: "⚠ ")) }
+        if !AXIsProcessTrusted() || configError != nil { title.append(NSAttributedString(string: "⚠ ")) }
         if state.paused { title.append(NSAttributedString(string: "⏸ ", attributes: dim)) }
         for (i, desk) in state.active.enumerated() {
             if i > 0 { title.append(NSAttributedString(string: " | ", attributes: dim)) }
@@ -57,19 +60,27 @@ final class StatusBar: NSObject, NSMenuDelegate {
             addAction(menu, "⚠ Accessibility access missing: open Settings", #selector(openSettings))
             menu.addItem(.separator())
         }
+        if let configError {
+            addAction(menu, "⚠ Config not applied, \(configError)", #selector(openConfig))
+            menu.addItem(.separator())
+        }
         add(menu, state.paused ? "Resume tiling" : "Pause tiling", "pause toggle")
         menu.addItem(.separator())
 
         let desks = submenu("Desks", in: menu)
+        add(desks, "Next desk", "desk next")
+        add(desks, "Previous desk", "desk prev")
+        desks.addItem(.separator())
         for n in Command.deskNumbers {
             let count = state.counts[n, default: 0]
             let title = count == 0 ? "Desk \(n)" : "Desk \(n) · \(count) window\(count == 1 ? "" : "s")"
             add(desks, title, "desk \(n)", checked: state.active.contains(n), dim: count == 0)
         }
 
-        let wide = state.accordion.contains(state.focused)
-        add(menu, "Dwindle", wide ? "layout toggle" : nil, checked: !wide)
-        add(menu, "Accordion", wide ? nil : "layout toggle", checked: wide)
+        let accordion = state.accordion.contains(state.focused)
+        add(menu, accordion ? "Change to Dwindle" : "Change to Accordion", "layout toggle")
+        let now = state.orientation.map { $0 ? " (now ↔)" : " (now ↕)" } ?? ""
+        add(menu, "Change orientation" + now, state.orientation == nil ? nil : "split toggle")
         menu.addItem(.separator())
 
         add(menu, "Float", state.window == nil ? nil : "float toggle", checked: state.window?.floating == true)
@@ -80,7 +91,12 @@ final class StatusBar: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        addAction(menu, "Open config", #selector(openConfig))
         add(menu, "Reload config", "reload")
+        menu.addItem(.separator())
+        let about = NSMenuItem(title: "tatami \(appVersion)", action: nil, keyEquivalent: "")
+        about.isEnabled = false
+        menu.addItem(about)
         add(menu, "Stop tatami", "stop")
     }
 
@@ -112,6 +128,16 @@ final class StatusBar: NSObject, NSMenuDelegate {
     }
 
     @objc private func command(_ sender: NSMenuItem) { if let line = sender.representedObject as? String { run(line) } }
+
+    /// In the default text editor; a missing file is created first, pointing at the built-in config.
+    @objc private func openConfig() {
+        let url = Daemon.configURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data("# Only what differs from `tatami defaults`. Apply with `tatami reload`.\n".utf8).write(to: url)
+        }
+        _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", url.path])
+    }
 
     @objc private func openSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)

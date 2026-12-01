@@ -9,12 +9,18 @@ guard !arguments.isEmpty else {
            tatami run                 (like start, but stays in the foreground)
            tatami defaults            (print the built-in config your own file overrides)
            tatami focus|move <left|right|up|down>
-           tatami desk <1-10|last> | send <1-10>
+           tatami desk <1-10|last|next|prev> | send <1-10>
            tatami split|layout|float|fullscreen toggle
            tatami pause toggle        (stop tiling, keep running; again to resume)
            tatami exec <shell command>
+           tatami version
     """)
     exit(64)
+}
+
+if arguments == ["version"] || arguments == ["--version"] {
+    print(appVersion)
+    exit(0)
 }
 
 if arguments == ["defaults"] {
@@ -30,9 +36,10 @@ if arguments == ["start"] || arguments == ["run"] {
         log("AeroSpace is running; quit it first")
         exit(1)
     }
-    guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else {
-        log("not trusted for Accessibility: grant it in System Settings, then start again")
-        exit(2)
+    // First run: macOS shows its prompt; tatami waits for the grant instead of asking for a second start.
+    if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) {
+        log("waiting for Accessibility access: System Settings > Privacy & Security > Accessibility")
+        while !AXIsProcessTrusted() { sleep(1) }
     }
     do {
         if arguments == ["run"] { try Daemon().run() }

@@ -6,13 +6,14 @@ import TatamiCore
 // Test isolation (used by tatami-e2e): TATAMI_PORT renames the CLI port, TATAMI_HOME holds config and state,
 // TATAMI_ONLY_PID limits tatami to the listed apps (comma separated).
 private let environment = ProcessInfo.processInfo.environment
-let portName = (environment["TATAMI_PORT"] ?? "dev.tatami.cli") as CFString
+let portName = (environment["TATAMI_PORT"] ?? "dev.nachop.tatami.cli") as CFString
+let appVersion = "0.1.0"  // the release workflow checks it against the tag
 private var daemon: Daemon!
 
 final class Daemon {
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     private static let testHome = environment["TATAMI_HOME"].map { URL(fileURLWithPath: $0) }
-    private static let configURL = testHome?.appendingPathComponent("config") ?? home.appendingPathComponent(".config/tatami/config")
+    static let configURL = testHome?.appendingPathComponent("config") ?? home.appendingPathComponent(".config/tatami/config")
     private static let stateURL = testHome?.appendingPathComponent("state.json")
         ?? home.appendingPathComponent("Library/Application Support/tatami/state.json")
     private static let onlyPIDs = environment["TATAMI_ONLY_PID"].map { Set($0.split(separator: ",").compactMap { pid_t($0) }) }
@@ -44,6 +45,8 @@ final class Daemon {
     private var born: [WindowID: Date] = [:]
     /// Windows the user toggled float on: tatami no longer floats those by itself.
     private var byHand: Set<WindowID> = []
+    /// Windows a `noborder` rule keeps without a border.
+    private var noBorder: Set<WindowID> = []
     private let borders = Borders()
     private var paused = false  // tatami keeps running but moves nothing, and gives the hotkeys back
     private lazy var statusBar = StatusBar { [unowned self] line in
@@ -176,7 +179,9 @@ final class Daemon {
         case .reload:
             do {
                 file = try Daemon.loadConfig()
+                statusBar.configError = nil
             } catch {
+                statusBar.configError = "\(error)"
                 return "\(error)"  // the running config stays
             }
             world.config = Daemon.gaps(file)
@@ -269,16 +274,17 @@ final class Daemon {
             // A dialog or panel gets focus from its app, or not at all: tatami follows, never decides. Forcing it took
             // focus from a password field for its Caps Lock indicator, which then closed and reopened in a loop.
             if floating { born[id] = Date() }
+            let rules = file.rules.filter { $0.app == worker.app.localizedName || $0.app == worker.app.bundleIdentifier }.map(\.action)
+            if rules.contains(.noborder) { noBorder.insert(id) }
             // Part of the arrangement saved last time? Then it goes back to exactly where it was.
             if let saved = claim(app: Daemon.key(worker.app), title: title, id: id),
                world.adopt(saved.id, as: id, floating: floating || saved.floating) { break }
-            let rule = file.rules.first { $0.app == worker.app.localizedName || $0.app == worker.app.bundleIdentifier }?.action
             var desk = rejoin.removeValue(forKey: id)
-            if desk == nil, case .desk(let n)? = rule { desk = n }
+            for case .desk(let n) in rules where desk == nil { desk = n }
             // At first start each open Window joins the Active Desk of its Monitor. So does a dialog or panel whenever
             // it opens: it belongs where its app shows it, not on the Monitor the mouse happens to have focus on.
             if desk == nil, initial || floating { desk = world.activeDesk(on: monitor(at: frame)) }
-            world.open(id, floating: floating || rule == .float, desk: desk, focus: !initial && !floating)
+            world.open(id, floating: floating || rules.contains(.float), desk: desk, focus: !initial && !floating)
         case .closed(let id):
             // Also reached by Hide and minimize: remember the Desk so the Window rejoins it.
             rejoin[id] = world.desk(of: id)
@@ -290,6 +296,7 @@ final class Daemon {
             left[id] = nil
             born[id] = nil
             byHand.remove(id)
+            noBorder.remove(id)
             native.remove(id)
             if osFocus == id { osFocus = nil }
             quietUntil = Date() + 0.5
@@ -354,7 +361,7 @@ final class Daemon {
             return borders.update(frames: [:], focused: nil, width: 0, active: 0, inactive: 0)
         }
         var frames: [WindowID: Rect] = [:]
-        for id in Set(shown.frames.keys).union(shown.floating).subtracting(shown.fullscreen) { frames[id] = actual[id] }
+        for id in Set(shown.frames.keys).union(shown.floating).subtracting(shown.fullscreen).subtracting(noBorder) { frames[id] = actual[id] }
         borders.update(frames: frames, focused: shown.focused, width: file.borderWidth,
                        active: file.borderActive, inactive: file.borderInactive)
     }
@@ -510,6 +517,7 @@ final class Daemon {
             active: world.monitors.compactMap { world.activeDesk(on: $0.id) }, focused: world.focusedDesk,
             counts: Dictionary(uniqueKeysWithValues: numbers.map { ($0, world.windows(onDesk: $0).count) }),
             accordion: Set(numbers.filter { world.layoutKind(ofDesk: $0) == .accordion }),
+            orientation: world.orientationSideBySide,
             window: layout.focused.map { (layout.floating.contains($0), layout.fullscreen.contains($0)) },
             paused: paused))
     }
@@ -555,13 +563,15 @@ final class Daemon {
                 let frontOnTop = stack.allSatisfy { $0 == stack[f] || depth[stack[f]]! < depth[$0]! }
                 if !buried.isEmpty || !frontOnTop { up = buried + [stack[f]] }
             }
-            // Floating Windows are drawn over Tiled ones: one that a Tiled Window covers comes forward again
-            // (from the back, so they keep their own order).
+            // A Floating Window stays above the Tiled ones used before it: one of those that covers it comes forward
+            // again (from the back, so they keep their own order). A Tiled Window used after it may cover it, as in
+            // macOS: the floating one was coming back over the window just clicked. `members` is most recent first.
+            let used = Dictionary(uniqueKeysWithValues: members.enumerated().map { ($1, $0) })
             let covered = members.filter(shown.floating.contains).sorted { depth[$0]! > depth[$1]! }.filter { f in
                 guard let r = actual[f] else { return false }
                 return tiled.contains { t in
                     let o = shown.frames[t]!
-                    return (depth[t]! < depth[f]! || up.contains(t)) && o.x < r.maxX && r.x < o.maxX && o.y < r.maxY && r.y < o.maxY
+                    return used[f]! < used[t]! && (depth[t]! < depth[f]! || up.contains(t)) && o.x < r.maxX && r.x < o.maxX && o.y < r.maxY && r.y < o.maxY
                 }
             }
             raise += up + covered

@@ -8,7 +8,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-label=dev.tatami
+label=dev.nachop.tatami
 identity=tatami-dev
 domain="gui/$(id -u)"
 bin="$HOME/.local/bin/tatami"
@@ -19,8 +19,12 @@ swift build -c release --product tatami
 
 # Stop whichever tatami is running (any build answers on the same port) and wait for it to put windows back.
 .build/release/tatami stop 2>/dev/null || true
+"$bin" stop 2>/dev/null || true  # an install from before the dev.tatami -> dev.nachop.tatami rename answers on the old port
 for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x tatami >/dev/null || break; sleep 0.5; done
 launchctl bootout "$domain/$label" 2>/dev/null || true
+# ponytail: migration from the old label; drop once no install predates it.
+launchctl bootout "$domain/dev.tatami" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/dev.tatami.plist"
 
 mkdir -p "$(dirname "$bin")" "$(dirname "$plist")"
 rm -f "$bin"  # a fresh file: overwriting a signed binary in place gets the new one killed
@@ -51,6 +55,6 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 0.5
 done
 echo "Installed, but tatami is not running (see $log)."
-echo "Most likely: allow $bin in System Settings > Privacy & Security > Accessibility, then:"
-echo "    launchctl kickstart $domain/$label"
+echo "Most likely it is waiting for Accessibility access: allow $bin in System Settings > Privacy & Security >"
+echo "Accessibility and it starts by itself."
 exit 1

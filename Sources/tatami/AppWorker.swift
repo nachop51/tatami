@@ -51,6 +51,7 @@ final class AppWorker {
     private var sizes: [WindowID: CGSize] = [:]  // last size set, to skip the slow resize call on a Desk switch
     private var saved: [WindowID: CGPoint] = [:]  // position before parking
     private var native: Set<WindowID> = []  // in macOS native fullscreen
+    private var leftFullscreen: [WindowID: Date] = [:]  // when: it is on no Space while that animates
     private var hungUntil: UInt64 = 0
     private var scanned = false
 
@@ -317,6 +318,8 @@ final class AppWorker {
                 for delay in [0.3, 1.0] { queue.asyncAfter(deadline: .now() + delay) { self.scan() } }
             case kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification:
                 if let id = id(of: el) { forget(id) }
+                // The front tab closed: the one behind it is on screen now, with no news of its own.
+                if name == kAXUIElementDestroyedNotification { for delay in [0, 0.3] { queue.asyncAfter(deadline: .now() + delay) { self.scan() } } }
             case kAXApplicationHiddenNotification:
                 // Hide: the Windows leave the tiling. The daemon remembers their Desks for when they return.
                 windows.keys.forEach(forget)
@@ -334,19 +337,23 @@ final class AppWorker {
 
     private func forget(_ id: WindowID) {
         windows[id] = nil; wanted[id] = nil; placed[id] = nil; sizes[id] = nil; saved[id] = nil; native.remove(id)
-        putBack[id] = nil
+        putBack[id] = nil; leftFullscreen[id] = nil
         send(.closed(id))
     }
 
-    private func moved(_ id: WindowID) {
-        guard let w = windows[id] else { return }
+    /// Whether the window is in native fullscreen now, telling the daemon when that changed.
+    private func fullscreen(_ id: WindowID, _ w: AXUIElement) -> Bool {
         let fullscreen = attribute(w, "AXFullScreen") as? Bool == true
         if fullscreen != native.contains(id) {
-            if fullscreen { native.insert(id) } else { native.remove(id) }
+            if fullscreen { native.insert(id) } else { native.remove(id); leftFullscreen[id] = Date() }
             placed[id] = nil; sizes[id] = nil
             send(.nativeFullscreen(id, fullscreen))
         }
-        guard !fullscreen, let got = frame(w) else { return }
+        return fullscreen
+    }
+
+    private func moved(_ id: WindowID) {
+        guard let w = windows[id], !fullscreen(id, w), let got = frame(w) else { return }
         send(.frame(id, got))
         guard case .frame(let want)? = placed[id] else { return }
         let off = [got.x - want.x, got.y - want.y, got.w - want.w, got.h - want.h].contains { abs($0) > 2 }
@@ -405,6 +412,16 @@ final class AppWorker {
                 send(.nativeFullscreen(id, true))
             }
         }
+        // Native tabs (Finder, Terminal): each tab is a window, and only the front one is shown. The ones behind
+        // are on no Space at all, so nowhere on screen: they leave the tiling as a closed window does, or each would
+        // keep a tile nobody sees. The front one was opened first, beside the tab it covers, and inherits its tile.
+        // A window is on no Space while it animates into or out of native fullscreen too: that one stays.
+        // ponytail: 2 s for that animation. And a tab coming back rejoins the Desk it left from, which is wrong
+        // only if its window changed Desk meanwhile.
+        for (id, w) in windows where !visible.contains(id) && isOnNoSpace(id) && !fullscreen(id, w) {
+            let since = Date().timeIntervalSince(leftFullscreen[id] ?? .distantPast)
+            if since > 2 { forget(id) } else { queue.asyncAfter(deadline: .now() + 2.1 - since) { self.scan() } }
+        }
         // tatami does not give a dialog or panel focus: if the app already did, before the window was known, say so now.
         if floated, scanned { reportFocus() }
         scanned = true
@@ -419,7 +436,9 @@ final class AppWorker {
         }
         guard app.isActive, let w = attribute(element, kAXFocusedWindowAttribute) else { return }
         var id: CGWindowID = 0
-        if _AXUIElementGetWindow(w as! AXUIElement, &id) == .success, windows[id] != nil { send(.focused(id)) }
+        guard _AXUIElementGetWindow(w as! AXUIElement, &id) == .success else { return }
+        if windows[id] == nil { scan() }  // a tab picked in its window: on screen again, with no news of a new window
+        if windows[id] != nil { send(.focused(id)) }
     }
 
     private func send(_ event: WindowEvent) { DispatchQueue.main.async { self.emit(event) } }
