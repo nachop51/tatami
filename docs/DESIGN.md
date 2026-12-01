@@ -23,7 +23,7 @@ Success is measured against the three AeroSpace problems that motivated it:
   public API falls short, isolated in one module.
 - No animations.
 - Swift, no third-party dependencies.
-- Personal tool: no code signing for distribution, no installer.
+- Distributed to others (2026-11-30, was "personal tool"): releases on GitHub, plain binary rather than an .app bundle, no paid Developer ID for now.
 - Any number of Monitors, 1 to N.
 
 ## Behaviour decisions
@@ -33,16 +33,20 @@ Success is measured against the three AeroSpace problems that motivated it:
 - Desks are created on demand, numbered 1–10. An empty Desk disappears when left.
 - A Desk lives on the Monitor where it was first opened, unless a **Pin** says
   otherwise. A Pin to a missing Monitor falls back to the nearest existing one.
+  Built in: Desks 1, 3, 5 pinned to Monitor 1 and 2, 4 to Monitor 2.
 - When a Monitor disconnects, its Desks migrate to a remaining Monitor and
   return when it reconnects.
 - `desk N` for a Desk on another Monitor shows it there; focus and cursor jump
   to it. `desk N` for the current Desk is a no-op. `desk last` is back-and-forth.
+  `desk next` / `desk prev` step through the Desks in number order, skipping
+  empty ones that are not on screen, and wrap around.
 - **Send** moves the focused Window to a Desk and switches to it.
 
 ### Layouts
 - Each Desk has one **Layout**: **Dwindle** (default) or **Accordion**, toggled per Desk.
 - Dwindle: new Window splits the focused Window along its longer side, takes
-  the right/bottom half, and gets focus. `split toggle` flips a split.
+  the right/bottom half, and gets focus. `split toggle` flips a split;
+  on an Accordion it turns the stack between left-right and top-bottom instead.
 - Mouse drag-resize of a Tiled Window updates the split ratio. Mouse drag-move
   swaps it with the Window under the drop point.
 - `focus <dir>` / `move <dir>` at a Monitor edge cross to the neighbouring
@@ -90,8 +94,8 @@ Success is measured against the three AeroSpace problems that motivated it:
 - One command vocabulary for CLI and binds. Binds can run shell commands via `exec`.
 - Bind keys: letters and digits follow the keyboard layout (`alt+z` is the key labelled Z on AZERTY
   or Dvorak); punctuation and named keys are physical US positions. (Added 2026-11-19.)
-- No binding modes. A menu bar item shows each Monitor's Active Desk, left to right (`1 | 4`, focused one bold), with Reload and Stop in its menu. (Added 2026-11-16; the plan first said no menu bar item.)
-- Launched by hand with `tatami start`; `tatami stop` restores every Window. `./install.sh` puts a release build in `~/.local/bin` and starts it at login through a LaunchAgent (`dev.tatami`, no KeepAlive); it signs the build with a self-signed certificate named `tatami-dev` when the keychain has one, so the Accessibility grant follows the certificate and survives rebuilds (checked: two different builds started without a new grant); ad-hoc signed, every build needs the grant again.
+- No binding modes. A menu bar item shows each Monitor's Active Desk, left to right (`1 | 4`, focused one bold), with Open config, Reload, the version and Stop in its menu; a refused reload shows a ⚠ and its error there. (Added 2026-11-16; the plan first said no menu bar item.)
+- Launched by hand with `tatami start`; `tatami stop` restores every Window. `./install.sh` puts a release build in `~/.local/bin` and starts it at login through a LaunchAgent (`dev.nachop.tatami`, no KeepAlive); it signs the build with a self-signed certificate named `tatami-dev` when the keychain has one, so the Accessibility grant follows the certificate and survives rebuilds (checked: two different builds started without a new grant); ad-hoc signed, every build needs the grant again.
 
 Sketch:
 
@@ -119,8 +123,10 @@ rule Ghostty = desk 1
 rule "System Settings" = float
 ```
 
-Rules match app name or bundle id, have two actions (`desk N`, `float`), and
-apply once when a Window opens.
+Rules match app name or bundle id, have three actions (`desk N`, `float`, `noborder`;
+several comma separated, or several rules for one app), and apply once when a Window opens.
+Built in: iPhone Mirroring is `float, noborder` (fixed size, and its frame has a transparent
+margin around the phone that a border would trace).
 
 ## Architecture
 
@@ -181,7 +187,7 @@ Made while writing the core, where the decisions above were silent:
 - `move <dir>` swaps with that neighbour. A Floating Window ignores `move`.
 - `focus <dir>` reaches Floating Windows too: one lying in that direction wins over the tiled neighbour if its centre is closer; from a Floating Window every Window is judged by centre. (Changed 2026-11-16 after dogfooding: Floating Windows were unreachable by keyboard.)
 - Fullscreen ends when another Window on the Desk gets focus or a Window opens there.
-- Accordion runs along the Monitor's longer side; `accordionPeek` defaults to 32. Default gaps 8 / 8.
+- Accordion runs along the Monitor's longer side until `split toggle` turns it (saved with the Desk); `accordionPeek` defaults to 32. Default gaps 8 / 8.
 - A Rule's `desk N` opens the Window there without switching Desk.
 - A Desk migrated from a disconnected Monitor arrives hidden; the focused Monitor falls back to where it went.
 - A Pin to a missing Monitor uses the nearest Monitor number.
@@ -194,7 +200,7 @@ Made while writing the core, where the decisions above were silent:
 - One private call: `_AXUIElementGetWindow`, to get a window id that survives a restart (state restore).
 - CLI talks to the running tatami over a `CFMessagePort`; hotkeys use Carbon `RegisterEventHotKey`.
 - Built-in binds with no config file: `alt+hjkl` focus, `alt+shift+hjkl` move, `alt+1…0` desk,
-  `alt+cmd+1…0` send (was `alt+ctrl+1…0` until 2026-11-19), `alt+tab` desk last, `alt+shift+enter` fullscreen, `alt+t` float, `alt+e` split, `alt+comma` layout.
+  `alt+cmd+1…0` send (was `alt+ctrl+1…0` until 2026-11-19), `alt+tab` desk last, `alt+ctrl+h/l` desk prev/next, `alt+shift+enter` fullscreen, `alt+t` float, `alt+e` split, `alt+comma` layout.
 - State file: `~/Library/Application Support/tatami/state.json`.
 - Live test, 8 windows on 2 Monitors: tiling, Desk switch (park and return), reload, bad command, stop
   from a hidden Desk, and restart after `kill -9` all behave. CLI round trip 11–13 ms.
@@ -317,6 +323,9 @@ Made while writing the core, where the decisions above were silent:
 - Found in use and fixed (2026-11-16), all about what sits above what. macOS brings one window forward at a time and keeps no order for tatami, so 150 ms after every change tatami compares the real order on screen with the one it needs and brings forward what is buried, far windows first:
   - Accordion: going outwards from the front Window, each Window must sit above the next, or its edge does not show. With three Windows, clicking the first and then the last buried the middle one.
   - Floating Windows stay above the Tiled ones of their Desk: a dialog used to end up behind the stack.
+    Changed after use (2026-12-01): only above the Tiled ones used before it. It came back over every Tiled Window
+    clicked after it (iPhone Mirroring over Telegram), and the mouse resting there then gave it focus. The one used
+    last is on top, as in macOS; tatami's own raises (Accordion) still never bury it.
 - Found in use and fixed (2026-11-16): the mouse over a system prompt (not managed, and above normal windows) counted as being on the Window underneath, which took the keyboard from the prompt. Hover now looks at every window up to the Dock's level.
 - Found in use and fixed (2026-11-27): a menu bar dropdown hanging over a Window without the keyboard closed as soon as the mouse went down it. Menus sit far above the Dock's level (101), so hover did not see them and focused the Window underneath. Hover now sees menu-level windows too, and does nothing while the mouse is on one, whichever app owns it. Covered by e2e (`menu`).
 - Changed after use (2026-11-27): focus follows the mouse once it rests (no move for 20 ms), not while it travels. Going from a Window to the menu bar crosses other apps' Windows; each took focus on the way, and the menu bar showed that app's menus on arrival. This also replaces the 30 ms throttle on hover. A pause that long over a Window on the way still focuses it (0.1 s at first: the wait was felt on every focus). Covered by e2e (`hover`).
