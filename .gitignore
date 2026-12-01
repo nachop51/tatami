@@ -17,3 +17,6 @@ DerivedData/
 .idea/
 .claude/
 *.swp
+
+# Local agent skills
+.agents/
