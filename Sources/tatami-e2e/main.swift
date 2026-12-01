@@ -1,9 +1,12 @@
 // End-to-end regression tests: a real tatami, real windows, real (synthetic) mouse input.
 //
-//   swift build && swift run tatami-e2e                  every scenario (about 2 minutes)
-//   swift build && swift run tatami-e2e dialogs follow   only those
-//   swift run tatami-e2e --list                          their names
-//   swift run tatami-e2e --no-mouse                      skip hovering and dragging
+//   ./e2e.sh                       every scenario (about 2 minutes)
+//   ./e2e.sh dialogs follow        only those
+//   ./e2e.sh --list                their names
+//   ./e2e.sh --no-mouse            skip hovering and dragging
+//
+// e2e.sh runs it under launchd, so it gets Accessibility for itself (asked on the first run) rather than
+// through the terminal that started it.
 //
 // macOS has one window server and one cursor per login session, so this cannot run headless: the test
 // windows are real and the mouse scenarios move the real cursor. --no-mouse also turns focus-follows-mouse
@@ -105,6 +108,28 @@ if CommandLine.arguments.contains("--app") {
                     // The app switches window by itself, as a launcher shortcut or the app switcher would.
                     if let n = words.last.flatMap(Int.init) { windows[n]?.makeKeyAndOrderFront(nil) }
                     print("selected")
+                case "tab":
+                    // A new window as a tab of another ("tab <window number>"), as Cmd+T in Finder or Terminal.
+                    if let n = words.last.flatMap(Int.init), let host = windows[n] {
+                        let w = NSWindow(contentRect: NSRect(x: 300, y: 300, width: 500, height: 400),
+                                         styleMask: [.titled, .resizable, .closable, .miniaturizable], backing: .buffered, defer: false)
+                        w.isReleasedWhenClosed = false
+                        w.title = "tatami e2e tab"
+                        host.addTabbedWindow(w, ordered: .above)
+                        w.makeKeyAndOrderFront(nil)
+                        windows[w.windowNumber] = w
+                        print("opened \(w.windowNumber)")
+                    }
+                case "fullscreen":
+                    // Into macOS native fullscreen, or back out of it ("fullscreen <window number>").
+                    if let n = words.last.flatMap(Int.init), let w = windows[n] {
+                        // By default macOS makes a window opened beside a fullscreen one a tab of it: the tab
+                        // behind is not a window on screen any more, and the tests would look for it in vain.
+                        NSWindow.allowsAutomaticWindowTabbing = false
+                        w.collectionBehavior.insert(.fullScreenPrimary)
+                        w.toggleFullScreen(nil)
+                    }
+                    print("toggled")
                 case "stall":
                     // The app answers nothing for a moment ("stall <ms>"), as a busy one does.
                     print("stalling")
@@ -193,7 +218,7 @@ func begin() {
     other = launchHelper()
     menuBarApp = launchHelper(["--accessory"])
     helperElements = [helper, other, menuBarApp].map { AXUIElementCreateApplication($0.process.processIdentifier) }
-    env["TATAMI_PORT"] = "dev.tatami.e2e.\(getpid()).\(sessions)"
+    env["TATAMI_PORT"] = "dev.nachop.tatami.e2e.\(getpid()).\(sessions)"
     env["TATAMI_HOME"] = home.path
     env["TATAMI_ONLY_PID"] = [helper, other, menuBarApp].map { "\($0.process.processIdentifier)" }.joined(separator: ",")
     env["TATAMI_DEBUG"] = "1"
@@ -276,7 +301,7 @@ func frame(_ id: CGWindowID) -> CGRect {
 func focused() -> CGWindowID { CGWindowID(ask("key").split(separator: " ").last ?? "0") ?? 0 }
 func cursor() -> CGPoint { CGEvent(source: nil)!.location }
 func near(_ a: CGFloat, _ b: CGFloat, _ tolerance: CGFloat = 3) -> Bool { abs(a - b) <= tolerance }
-func show(_ r: CGRect) -> String { "(\(Int(r.minX)), \(Int(r.minY)), \(Int(r.width))x\(Int(r.height)))" }
+func show(_ r: CGRect) -> String { r.isNull ? "(not found)" : "(\(Int(r.minX)), \(Int(r.minY)), \(Int(r.width))x\(Int(r.height)))" }
 /// The line of `tatami state` for one Desk ("" when the Desk does not exist).
 func deskLine(_ n: String) -> String { tatami("state").components(separatedBy: "\n").first { $0.hasPrefix("desk \(n) ") } ?? "" }
 /// The number of the focused Desk.
@@ -284,7 +309,7 @@ func focusedDesk() -> String {
     tatami("state").split(separator: "\n").first { $0.contains("focused") }?.split(separator: " ").dropFirst().first.map(String.init) ?? "1"
 }
 func isFloating(_ id: CGWindowID) -> Bool {
-    tatami("state").components(separatedBy: "\n").contains { $0.contains("floating") && $0.components(separatedBy: "floating").last!.contains(String(id)) }
+    tatami("state").components(separatedBy: "\n").contains { $0.contains("floating") && $0.components(separatedBy: "floating").last!.prefix { $0 != "]" }.contains(String(id)) }
 }
 /// Front to back position among all on-screen windows.
 func depth(_ id: CGWindowID) -> Int {
@@ -341,6 +366,11 @@ func press(_ key: CGKeyCode, _ flags: CGEventFlags) {
         event.post(tap: .cghidEventTap)
         usleep(60_000)
     }
+    // Let the modifiers go, as a keyboard does: left as they were, the session keeps them held, and every later
+    // synthetic click and drag carries them (with Option an edge drag resizes both sides: "drag" failed after "accordion").
+    let release = CGEvent(keyboardEventSource: nil, virtualKey: 58 /* option: a modifier key makes it a flags-changed event */, keyDown: false)!
+    release.flags = []
+    release.post(tap: .cghidEventTap)
     usleep(400_000)
 }
 
@@ -375,6 +405,50 @@ scenario("focus") {
     check("a window activated from outside gets the cursor", "cursor \(cursor()) window \(show(frame(b)))") { frame(b).contains(cursor()) }
     tatami("focus", "left")
     check("back on the left window", "focused \(focused())") { focused() == a }
+}
+
+// Found in a crash report: with a window in macOS native fullscreen, focusing in a direction killed tatami. The
+// fullscreen window keeps its place in the tree but has no tile, and navigation assumed every window has one.
+scenario("native-fullscreen") {
+    let a = open(), b = open(), c = open()
+    _ = ask("fullscreen \(c)")
+    usleep(2_500_000)  // the animation into a Space of its own
+    tatami("focus", "left")  // from the fullscreen window itself
+    check("focus in a direction from the fullscreen window: tatami still runs") { daemon.isRunning }
+    _ = ask("select \(a)")  // back to the Space of the others: Accessibility only lists the windows of the Space on screen
+    usleep(1_500_000)
+    checkPair("the others share the Monitor meanwhile", a, b)
+    tatami("focus", "right")  // past the fullscreen window's place in the tree
+    check("tatami still runs") { daemon.isRunning }
+    check("focus right from the left window reaches the other tiled one", "focused \(focused()) a \(a) b \(b)") { focused() == b }
+    _ = ask("select \(c)")
+    usleep(1_500_000)
+    let d = open()  // the front Tiled Window, which a new window splits, is the fullscreen one
+    check("a window opened beside the fullscreen one: tatami still runs") { daemon.isRunning }
+    _ = ask("fullscreen \(c)")
+    usleep(2_500_000)
+    check("out of fullscreen it is tiled again, beside the window opened meanwhile",
+          "a \(show(frame(a))) b \(show(frame(b))) c \(show(frame(c))) d \(show(frame(d))) area \(show(area))\n\(tatami("state"))") {
+        let fc = frame(c), fd = frame(d)
+        // Wherever on the Desk that is: with focus following the mouse, the window under the cursor is the one that got split.
+        return !fc.isNull && !fd.isNull && area.contains(fc) && near(fd.minX - fc.maxX, inner) && near(fc.minY, fd.minY) && near(fc.height, fd.height)
+    }
+}
+
+// Found testing native fullscreen: each tab of a window with native tabs (Finder, Terminal) is a window of its own,
+// and only the front one is on screen. The tabs behind kept their tiles: holes no window filled.
+scenario("tabs") {
+    let a = open(), b = open()
+    let t = open("tab \(b)")
+    checkPair("a new tab takes the place of the tab it covers", a, t)
+    check("and has focus", "focused \(focused())") { focused() == t }
+    _ = ask("select \(b)")  // the other tab is picked
+    usleep(1_500_000)
+    checkPair("the tab picked instead takes that place", a, b)
+    check("and has focus", "focused \(focused())") { focused() == b }
+    _ = ask("close \(b)")
+    usleep(1_500_000)
+    checkPair("closing the front tab leaves the one behind it tiled", a, t)
 }
 
 scenario("hover", needsMouse: true) {
@@ -504,6 +578,7 @@ scenario("accordion-stack", needsMouse: true) {
 func middleOfArea() -> String { "\(Int(area.midX - 180)) \(Int(primaryHeight - (area.midY + 100)))" }
 
 // Found in use: a dialog (a Floating Window) ended up behind the Accordion's windows and could not be reached.
+// tatami's own raises must not bury it.
 scenario("float-above") {
     let a = open(), b = open()
     tatami("layout", "toggle")
@@ -512,13 +587,15 @@ scenario("float-above") {
     check("the dialog is a Floating Window, in front", "depths dialog \(depth(dialog)) a \(depth(a)) b \(depth(b))") {
         isFloating(dialog) && depth(dialog) < depth(a) && depth(dialog) < depth(b)
     }
-    for (name, w) in [("one", a), ("the other", b)] {
-        _ = ask("select \(w)")  // a Tiled Window comes forward, as when it is clicked
-        usleep(1_200_000)
-        check("\(name) Tiled Window takes the keyboard", "focused \(focused())") { focused() == w }
-        check("and the Floating Window is above both Tiled ones again", "depths dialog \(depth(dialog)) a \(depth(a)) b \(depth(b))") {
-            depth(dialog) < depth(a) && depth(dialog) < depth(b)
-        }
+    // Changed after use: it used to come back over every Tiled Window clicked after it. Now the one used last is on top, as in macOS.
+    _ = ask("select \(a)")  // a Tiled Window comes forward, as when it is clicked
+    usleep(1_200_000)
+    check("a Tiled Window clicked after it takes the keyboard", "focused \(focused())") { focused() == a }
+    check("and stays above the Floating Window", "depths dialog \(depth(dialog)) a \(depth(a))") { depth(a) < depth(dialog) }
+    _ = ask("select \(dialog)")
+    usleep(1_200_000)
+    check("the Floating Window clicked again is above both Tiled ones", "depths dialog \(depth(dialog)) a \(depth(a)) b \(depth(b))") {
+        depth(dialog) < depth(a) && depth(dialog) < depth(b)
     }
 }
 
@@ -876,8 +953,10 @@ if let unknown = names.first(where: { name in !scenarios.contains { $0.name == n
     print("no scenario \"\(unknown)\"; there are: \(scenarios.map(\.name).joined(separator: " "))")
     exit(64)
 }
-guard AXIsProcessTrusted() else { print("not trusted for Accessibility"); exit(2) }
-guard CFMessagePortCreateRemote(nil, "dev.tatami.cli" as CFString) == nil else {
+guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else {
+    print("not trusted for Accessibility: allow tatami-e2e when macOS asks, then run again"); exit(2)
+}
+guard CFMessagePortCreateRemote(nil, "dev.nachop.tatami.cli" as CFString) == nil else {
     print("your tatami is running: `tatami stop` first (it would fight over the test windows)")
     exit(2)
 }
