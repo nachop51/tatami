@@ -109,6 +109,13 @@ indirect enum Node: Equatable, Codable {
         rewrite { .leaf($0 == a ? b : $0 == b ? a : $0) }!
     }
 
+    /// The axis of the split that directly holds `w`; nil if `w` is alone or not here.
+    func axis(holding w: WindowID) -> Axis? {
+        guard case .split(let axis, _, let a, let b) = self else { return nil }
+        if a == .leaf(w) || b == .leaf(w) { return axis }
+        return a.axis(holding: w) ?? b.axis(holding: w)
+    }
+
     /// Flip the split that directly holds `w`.
     func togglingSplit(of w: WindowID) -> Node {
         guard case .split(let axis, let ratio, let a, let b) = self else { return self }

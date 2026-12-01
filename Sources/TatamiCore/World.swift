@@ -20,6 +20,7 @@ struct Desk {
     var monitor: MonitorID  // where it shows now
     var home: MonitorID  // where it was first opened; it returns here when that Monitor reconnects
     var layout = LayoutKind.dwindle
+    var axis: Axis?  // the way an Accordion runs, set by `split toggle`; nil: along the Monitor's longer side
     var tree: Node?  // Tiled Windows
     var floating: [WindowID] = []
     var history: [WindowID] = []  // every Window of the Desk, most recently focused first
@@ -72,7 +73,7 @@ public struct World {
         self.layouts = layouts
         if let saved {
             for (n, d) in saved.desks where Command.deskNumbers.contains(n) {
-                var desk = Desk(monitor: d.monitor, home: d.home, layout: d.layout)
+                var desk = Desk(monitor: d.monitor, home: d.home, layout: d.layout, axis: d.axis)
                 desk.tree = d.tree?.mapping { $0 | ghostBit }
                 desks[n] = desk
                 for f in d.floating { ghostFloats[f | ghostBit] = n }
@@ -94,6 +95,13 @@ public struct World {
     public func desk(of w: WindowID) -> Int? { desks.first { $0.value.history.contains(w) }?.key }
     public func windows(onDesk n: Int) -> [WindowID] { desks[n]?.history ?? [] }
     public func layoutKind(ofDesk n: Int) -> LayoutKind? { desks[n]?.layout }
+    /// What `split toggle` turns on the focused Desk, as it is now: true left to right, false top to bottom;
+    /// nil when there is nothing to turn (a Dwindle Window alone, or none).
+    public var orientationSideBySide: Bool? {
+        let d = desks[focusedDesk]!
+        if d.layout == .accordion { return sideBySide(d) }
+        return focusedWindow.flatMap { d.tree?.axis(holding: $0) }.map { $0 == .sideBySide }
+    }
     /// The Monitor a Window's Desk shows on.
     public func monitorFrame(of w: WindowID) -> Rect? { desk(of: w).map { frame(desks[$0]!.monitor) } }
 
@@ -103,6 +111,7 @@ public struct World {
     public struct Snapshot: Codable, Equatable {
         struct DeskState: Codable, Equatable {
             var layout: LayoutKind
+            var axis: Axis?
             var home: MonitorID
             var monitor: MonitorID
             var tree: Node?
@@ -117,7 +126,7 @@ public struct World {
 
     public var snapshot: Snapshot {
         Snapshot(desks: desks.mapValues {
-                     .init(layout: $0.layout, home: $0.home, monitor: $0.monitor, tree: $0.live, floating: $0.floating, front: $0.history.first)
+                     .init(layout: $0.layout, axis: $0.axis, home: $0.home, monitor: $0.monitor, tree: $0.live, floating: $0.floating, front: $0.history.first)
                  },
                  active: active, focusedMonitor: focusedMonitor, lastDesk: lastDesk)
     }
@@ -187,7 +196,7 @@ public struct World {
                     for (w, r) in tiles(d) { out.frames[w] = r.inset(config.gapInner / 2) }
                 case .accordion:
                     let area = m.inset(config.gapOuter), leaves = tree.leaves
-                    let wide = area.w >= area.h
+                    let wide = sideBySide(d)
                     let length = wide ? area.w : area.h
                     let peek = leaves.count > 1 ? min(config.accordionPeek, length / 2 / Double(leaves.count - 1)) : 0
                     let size = length - peek * Double(leaves.count - 1)
@@ -361,13 +370,21 @@ public struct World {
             if Command.deskNumbers.contains(target) { show(target) }
         case .deskLast:
             if let l = lastDesk { show(l) }
+        case .deskNext, .deskPrev:
+            // Desks with Windows, and the ones on screen: the empty rest is skipped.
+            let all = deskNumbers, i = all.firstIndex(of: n)!
+            show(all[(i + (command == .deskNext ? 1 : all.count - 1)) % all.count])
         case .send(let target):
             guard let w = focusedWindow, target != n, Command.deskNumbers.contains(target) else { return }
             ensure(target)
             transfer(w, from: n, to: target)
             show(target)
         case .splitToggle:
-            if let w = focusedWindow { desks[n]!.tree = desks[n]!.tree?.togglingSplit(of: w) }
+            if desks[n]!.layout == .accordion {
+                desks[n]!.axis = sideBySide(desks[n]!) ? .stacked : .sideBySide
+            } else if let w = focusedWindow {
+                desks[n]!.tree = desks[n]!.tree?.togglingSplit(of: w)
+            }
         case .layoutToggle:
             desks[n]!.layout = desks[n]!.layout == .dwindle ? .accordion : .dwindle
         case .floatToggle:
@@ -397,6 +414,12 @@ public struct World {
     private func tiled(_ d: Desk) -> Node? { native.isEmpty ? d.live : d.live?.keeping { !native.contains($0) } }
 
     private func tiles(_ d: Desk) -> [WindowID: Rect] { tiled(d)?.frames(in: tileArea(d), cap: cap) ?? [:] }
+
+    /// Whether Desk `d`'s Accordion runs left to right.
+    private func sideBySide(_ d: Desk) -> Bool {
+        let m = frame(d.monitor)
+        return d.axis.map { $0 == .sideBySide } ?? (m.w >= m.h)
+    }
 
     private func has(_ m: MonitorID) -> Bool { monitors.contains { $0.id == m } }
     private func frame(_ m: MonitorID) -> Rect { monitors.first { $0.id == m }!.frame }
@@ -464,7 +487,7 @@ public struct World {
         if floating {
             d.floating.append(w)
         } else if let tree = d.tree, let target = d.frontTiled {
-            let r = tiles(d)[target]!
+            let r = tiles(d)[target] ?? tileArea(d)  // native fullscreen: no tile, the newcomer gets the room
             d.tree = tree.inserting(w, at: target, r.w >= r.h ? .sideBySide : .stacked)
         } else if let tree = d.tree {
             // Only placeholders so far: keep them, they may still be claimed.
@@ -500,8 +523,7 @@ public struct World {
     private func neighbour(of w: WindowID, _ dir: Direction, on n: Int) -> WindowID? {
         let d = desks[n]!
         if d.layout == .accordion {
-            let area = frame(d.monitor)
-            let along: [Direction] = area.w >= area.h ? [.left, .right] : [.up, .down]
+            let along: [Direction] = sideBySide(d) ? [.left, .right] : [.up, .down]
             let step = [.left, .up].contains(dir) ? -1 : 1
             if let leaves = d.live?.leaves, let i = leaves.firstIndex(of: w) {
                 if along.contains(dir) { return leaves.indices.contains(i + step) ? leaves[i + step] : nil }
@@ -516,7 +538,8 @@ public struct World {
         for f in d.floating { frames[f] = floatFrames[f] }
 
         var tiled: WindowID?
-        if let tree = d.live, tree.contains(w) {
+        // `tiled`, not `live`: a native fullscreen Window is in the tree but has no tile.
+        if let tree = self.tiled(d), tree.contains(w) {
             tiled = nearest(from: frames[w]!, dir, d.history.filter { $0 != w && tree.contains($0) }.map { ($0, frames[$0]!) })
         }
         // A Floating Window whose frame is not known yet cannot be judged: fall back to the front Tiled Window.

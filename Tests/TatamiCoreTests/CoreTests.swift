@@ -53,9 +53,13 @@ final class CoreTests: XCTestCase {
 
     func testSplitToggle() {
         var w = world()
-        w.open(1); w.open(2)
+        w.open(1)
+        XCTAssertNil(w.orientationSideBySide)  // alone: nothing to turn
+        w.open(2)
+        XCTAssertEqual(w.orientationSideBySide, true)
         w.apply(.splitToggle)
         XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 1000, 300), 2: Rect(0, 300, 1000, 300)])
+        XCTAssertEqual(w.orientationSideBySide, false)
     }
 
     // MARK: Focus and move
@@ -191,6 +195,38 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(w.layout.front, [])
     }
 
+    func testAccordionAxis() {
+        var w = three()
+        let dwindle = w.layout.frames
+        w.apply(.layoutToggle)
+        XCTAssertEqual(w.orientationSideBySide, true)
+        w.apply(.splitToggle)  // turns the Accordion, leaves the Dwindle tree alone
+        XCTAssertEqual(w.orientationSideBySide, false)
+        XCTAssertEqual(w.layout.frames, [1: Rect(0, 0, 1000, 500), 2: Rect(0, 50, 1000, 500), 3: Rect(0, 100, 1000, 500)])
+        w.apply(.focus(.left))
+        XCTAssertEqual(w.focusedWindow, 3)
+        w.apply(.focus(.up))
+        XCTAssertEqual(w.focusedWindow, 2)
+        var r = World(monitors: [a], config: w.config, restoring: w.snapshot)
+        for id: WindowID in [1, 2, 3] { r.adopt(id, as: id) }
+        XCTAssertEqual(r.layout.frames[3], Rect(0, 100, 1000, 500))
+        w.apply(.layoutToggle)
+        XCTAssertEqual(w.layout.frames, dwindle)
+    }
+
+    func testDeskNextPrev() {
+        var w = world()
+        w.open(1); w.open(3, desk: 3); w.open(5, desk: 5)
+        w.apply(.deskNext)
+        XCTAssertEqual(w.focusedDesk, 3)  // empty Desk 2 skipped
+        w.apply(.deskNext); w.apply(.deskNext)
+        XCTAssertEqual(w.focusedDesk, 1)  // wraps
+        w.apply(.deskPrev)
+        XCTAssertEqual(w.focusedDesk, 5)
+        w.apply(.deskLast)
+        XCTAssertEqual(w.focusedDesk, 1)
+    }
+
     func testFloatToggle() {
         var w = world()
         w.open(1); w.open(2)
@@ -261,6 +297,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(Command("  move   down "), .move(.down))
         XCTAssertEqual(Command("desk 10"), .desk(10))
         XCTAssertEqual(Command("desk last"), .deskLast)
+        XCTAssertEqual(Command("desk next"), .deskNext)
+        XCTAssertEqual(Command("desk prev"), .deskPrev)
         XCTAssertEqual(Command("send 3"), .send(3))
         XCTAssertEqual(Command("split toggle"), .splitToggle)
         XCTAssertEqual(Command("layout toggle"), .layoutToggle)
@@ -399,6 +437,19 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(w.layout.frames[2], Rect(500, 0, 500, 600))
     }
 
+    /// A native fullscreen Window keeps its place in the tree but has no tile: nothing may assume it has one.
+    func testNativeFullscreenWindowHasNoTileToNavigateOrSplit() {
+        var w = three()
+        w.setNativeFullscreen(3, true)  // 3 is focused
+        w.apply(.focus(.left))  // from the fullscreen Window itself
+        w.focus(window: 1)
+        w.apply(.focus(.right))  // past it: 2 has the whole right side now
+        XCTAssertEqual(w.focusedWindow, 2)
+        w.focus(window: 3)
+        w.open(4)  // splits the front Tiled Window, which is the fullscreen one
+        XCTAssertNotNil(w.layout.frames[4])
+    }
+
     // MARK: Saving and restoring
 
     func testRestoreBringsBackTheSameArrangement() throws {
@@ -478,6 +529,7 @@ final class CoreTests: XCTestCase {
         bind alt+enter   = exec open -a Ghostty
         rule Ghostty = desk 1
         rule "System Settings" = float
+        rule "iPhone Mirroring" = float, noborder
         """)
         XCTAssertEqual(c.layout.gapInner, 16)
         XCTAssertEqual(c.borderWidth, 8)
@@ -487,12 +539,13 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(c.binds.map(\.keys), ["alt+shift+h", "alt+enter"])
         XCTAssertEqual(c.binds[1].command, .exec("open -a Ghostty"))
         XCTAssertEqual(c.binds[1].line, 11)
-        XCTAssertEqual(c.rules, [.init(app: "Ghostty", action: .desk(1)), .init(app: "System Settings", action: .float)])
+        XCTAssertEqual(c.rules, [.init(app: "Ghostty", action: .desk(1)), .init(app: "System Settings", action: .float),
+                                 .init(app: "iPhone Mirroring", action: .float), .init(app: "iPhone Mirroring", action: .noborder)])
     }
 
     func testConfigFileReportsLineOfError() {
         for (text, line) in [("gap.inner = 4\nbind alt+x = dance", 2), ("nonsense", 1), ("\n\ngap.inner = wide", 3),
-                             ("pin 11 = monitor 1", 1), ("pin 1,x = monitor 1", 1), ("rule X = send 2", 1), ("colour = red", 1)] {
+                             ("pin 11 = monitor 1", 1), ("pin 1,x = monitor 1", 1), ("rule X = send 2", 1), ("rule X = float, glow", 1), ("colour = red", 1)] {
             XCTAssertThrowsError(try ConfigFile(parsing: text), text) {
                 XCTAssertEqual(($0 as? ConfigFile.ParseError)?.line, line, text)
             }
@@ -509,7 +562,7 @@ final class CoreTests: XCTestCase {
         """)
         XCTAssertEqual(c.layout.gapInner, 20)
         XCTAssertEqual(c.layout.gapOuter, 8)  // untouched default
-        XCTAssertEqual(c.binds.filter { $0.keys.split(separator: "+").contains("h") }.map(\.command), [.focus(.left), .desk(9)])
+        XCTAssertEqual(c.binds.filter { $0.keys.split(separator: "+").contains("h") }.map(\.command), [.focus(.left), .deskPrev, .desk(9)])
         XCTAssertFalse(c.binds.contains { $0.keys == "alt+comma" })
         XCTAssertTrue(c.binds.contains { $0.keys == "cmd+k" && $0.command == .layoutToggle })
         XCTAssertEqual(c.binds.count, ConfigFile.builtin.binds.count)  // one replaced, one removed, one added
@@ -531,7 +584,8 @@ final class CoreTests: XCTestCase {
     }
 
     func testBuiltinConfig() {
-        XCTAssertEqual(ConfigFile.builtin.binds.count, 33)
+        XCTAssertEqual(ConfigFile.builtin.binds.count, 35)
+        XCTAssertEqual(ConfigFile.builtin.pins, [1: 1, 3: 1, 5: 1, 2: 2, 4: 2])
         XCTAssertTrue(ConfigFile.builtin.binds.contains { $0.keys == "alt+0" && $0.command == .desk(10) })
     }
 }

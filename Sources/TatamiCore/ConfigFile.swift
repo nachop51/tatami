@@ -9,7 +9,7 @@ public struct ConfigFile: Equatable, Sendable {
         public var line: Int
     }
 
-    public enum RuleAction: Equatable, Sendable { case desk(Int), float }
+    public enum RuleAction: Equatable, Sendable { case desk(Int), float, noborder }
 
     public struct Rule: Equatable, Sendable {
         public var app: String  // app name or bundle id
@@ -53,11 +53,16 @@ public struct ConfigFile: Equatable, Sendable {
         for (key, dir) in [("h", "left"), ("j", "down"), ("k", "up"), ("l", "right")] {
             lines += ["bind alt+\(key) = focus \(dir)", "bind alt+shift+\(key) = move \(dir)"]
         }
+        lines += ["bind alt+ctrl+h = desk prev", "bind alt+ctrl+l = desk next"]
+        // With one Monitor both Pins land on it; Desks 6 to 10 stay where they are first opened.
+        lines += ["", "pin 1,3,5 = monitor 1", "pin 2,4 = monitor 2", ""]
         for n in Command.deskNumbers {
             lines += ["bind alt+\(n % 10) = desk \(n)", "bind alt+cmd+\(n % 10) = send \(n)"]
         }
         // It resizes, but never wider than about 740 px: tiled, it would be found out and floated a moment later.
         lines += ["", "rule com.apple.systempreferences = float"]
+        // iPhone Mirroring: a fixed size, and a frame with a transparent margin around the phone the border would trace.
+        lines += ["rule com.apple.ScreenContinuity = float, noborder"]
         return lines.joined(separator: "\n")
     }()
 
@@ -127,13 +132,18 @@ public struct ConfigFile: Equatable, Sendable {
                     for desk in desks { layouts[desk!] = kind }
                 case "rule":
                     let app = subject.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                    guard !app.isEmpty else { throw fail("expected `rule <app> = <desk N | float>`") }
-                    if value == "float" {
-                        rules.append(Rule(app: app, action: .float))
-                    } else if case .desk(let n)? = Command(value) {
-                        rules.append(Rule(app: app, action: .desk(n)))
-                    } else {
-                        throw fail("a rule's action is `desk <1-10>` or `float`, got `\(value)`")
+                    guard !app.isEmpty else { throw fail("expected `rule <app> = <desk N | float | noborder>, ...`") }
+                    for part in value.split(separator: ",") {
+                        let action = part.trimmingCharacters(in: .whitespaces)
+                        if action == "float" {
+                            rules.append(Rule(app: app, action: .float))
+                        } else if action == "noborder" {
+                            rules.append(Rule(app: app, action: .noborder))
+                        } else if case .desk(let n)? = Command(action) {
+                            rules.append(Rule(app: app, action: .desk(n)))
+                        } else {
+                            throw fail("a rule's actions are `desk <1-10>`, `float` and `noborder`, got `\(action)`")
+                        }
                     }
                 default:
                     throw fail("unknown key `\(key)`")
